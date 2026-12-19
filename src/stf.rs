@@ -38,10 +38,13 @@ pub fn execute_block(
     if gas_used != header.gas_used {
         // still return computed values; caller can compare
     }
+    let state_root = state.state_root();
+    let receipts_root = block::receipts_root(&receipts);
+    let transactions_root = block::transactions_root(raw_txs);
     Ok(BlockResult {
-        state_root: state.state_root(),
-        receipts_root: block::receipts_root(&receipts),
-        transactions_root: block::transactions_root(raw_txs),
+        state_root,
+        receipts_root,
+        transactions_root,
         logs_bloom: bloom,
         gas_used,
         receipts,

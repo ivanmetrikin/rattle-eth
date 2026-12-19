@@ -7,18 +7,18 @@ Measured comparison of `rattle-eth` with Geth's execution packages and revm, the
 | Item | Value |
 |---|---|
 | CPU | Intel Xeon Processor, family 6 model 173, 4 cores / 4 threads, KVM |
-| ISA | x86_64, AVX2, AVX-512 |
+| ISA | x86_64, AVX2, AVX-512, BMI2, ADX |
 | OS | Linux 6.12.120+, Ubuntu guest |
 | RAM | 16,387,308 kB `MemTotal` |
 | Date | 2026-12-19 |
 
-Full `lscpu` output is in `bench/results/machine.txt`. The harness ran after the Rattle bootstrap and the proof build had finished, on an otherwise idle machine.
+Full `lscpu` output is in `bench/results/machine.txt`. The harness ran after the correctness suite, on an otherwise idle machine.
 
 ## Pinned clients
 
 | Client | Version | What was timed |
 |---|---|---|
-| rattle-eth | this repository, O3 whole-program unproved build | `build/rattle-eth`, 823,968 bytes |
+| rattle-eth | this repository, O3 whole-program unproved build | `build/rattle-eth`, 1,050,856 bytes |
 | Rattle compiler | stage 5 bootstrap, sha256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` | `/opt/rattle-src/rattle/build/rattle` |
 | Geth | 1.17.11-stable `8f1cb155` | official binary, plus `bench/geth-bench` against `go-ethereum` v1.17.11 |
 | Reth | 2.12.1 `749867fe` | official binary, used for size and startup only |
@@ -32,9 +32,10 @@ Reth's node binary was not driven as an EVM harness. The Rust execution comparis
 2. Use the same bytecode, calldata, prestate, and block fixture for every client.
 3. Warm up once, then take 7 timed samples of each client's own inner loop. Report the median, and the p95 and p99 of those samples. With 7 samples, both p95 and p99 are the slowest sample.
 4. Time only execution. State setup, StateDB commit, and database reopen happen outside the timer. The EVM gas totals exclude the 21,000 intrinsic gas.
-5. Keep a sample only when gas matches. For the block fixture and the MPT bench, also require the state root or trie root to match Geth.
-6. Peak RSS is `ru_maxrss` from `wait4`. Cold startup is the median of 11 process launches of a command that exits immediately: `rattle-eth help`, `geth-bench noop`, `revm-bench noop`, `geth version`, and `reth --version`.
+5. Keep a sample only when gas matches. For the block fixtures and the MPT bench, also require the state root or trie root to match Geth.
+6. Peak RSS is `ru_maxrss` from `wait4`. Cold startup is the median of process launches of a command that exits immediately: `rattle-eth help`, `geth-bench noop`, `revm-bench noop`, `geth version`, and `reth --version`.
 7. Compilation time is wall time on this machine. Rattle times rebuild the standard library from source. The Go time uses a warm module cache. The revm time is a clean `cargo build --release`.
+8. Throughput in MB/s is the timed byte count divided by the median wall time.
 
 Workloads:
 
@@ -44,20 +45,35 @@ Workloads:
 - `ecrecover`, 200 times, of one signature over `keccak256("rattle-eth-bench")`.
 - EVM: ADD loop, KECCAK256 loop, Fibonacci-style ADD/SWAP, SSTORE loop, ERC-20-like SLOAD/SSTORE decrements, CREATE, and nested CALL.
 - One Cancun block of 8 signed legacy transfers, executed 20 times, including sender recovery and, for rattle-eth and Geth, the state root.
+- One Cancun block of 50 signed legacy transfers, alternating two recipients, executed 20 times, with the same root check.
 
 ## Correctness gates
 
 | Check | Result |
 |---|---|
-| Built-in `rattle-eth test` | passed on the O3 binary |
+| Built-in `rattle-eth test` | passed on the O3 binary, including secp256k1 edge cases |
 | `rlptest.json` / `invalidRLPTest.json` | 28 / 0 and 26 / 0 |
 | `trietest.json` / `trieanyorder.json` / secure trie | 5 / 0, 7 / 0, 3 / 0 |
 | Cancun GeneralStateTests | 2,642 passed, 0 failed |
-| Workload gas, rattle-eth vs Geth vs revm | identical on all 7 EVM workloads and the block |
-| Block state root | `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136` on rattle-eth and Geth |
+| secp256k1 edges | `v=27` and `v=28`, high-s, zero `r`/`s`, out-of-range `r` and recovery id, invalid curve `x`, public key, 11 sign/recover roundtrips, and all 8 fixture recoveries |
+| Workload gas, rattle-eth vs Geth vs revm | identical on all 7 EVM workloads and both blocks |
+| 8-transfer block state root | `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136` on rattle-eth and Geth |
+| 50-transfer block state root | `93898888d1f5c3975e0c4faa43c4fa0bb04d2816f15bc885302841c542f49355` on rattle-eth and Geth |
 | MPT root | identical on rattle-eth and Geth |
 
 Five Paris fixtures publish roots that disagree with Geth 1.17.11. The client matches Geth on those posts, and the harness accepts that documented divergence. The Cancun posts used for the suite result are the Cancun entries.
+
+## Change from the first pass
+
+The first published pass is the baseline. This pass replaced the portable secp256k1 path and the Keccak permutation, then reran the same harness.
+
+| Measurement | First pass | This pass |
+|---|---:|---:|
+| `ecrecover`, ops/s | 46.21 | 17,518.59 |
+| 8-transfer block, median ms | 3,463.910 | 15.209 |
+| Keccak-256, MB/s | 379.03 | 586.93 |
+| KECCAK256 EVM loop, Mgas/s | 103.56 | 182.59 |
+| EVM workloads led by rattle-eth | 6 / 7 | 7 / 7 |
 
 ## EVM throughput
 
@@ -65,57 +81,69 @@ Median Mgas/s is execution gas divided by median wall time. SSTORE and CREATE ch
 
 | Workload | Gas | rattle-eth Mgas/s | Geth Mgas/s | revm Mgas/s | rattle-eth median / p95 ms | Geth median / p95 ms | revm median / p95 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| ADD loop | 440,000 | 349.31 | 108.34 | 219.96 | 1.260 / 1.280 | 4.061 / 4.313 | 2.000 / 2.035 |
-| KECCAK256 loop | 352,600 | 103.56 | 169.89 | 105.73 | 3.405 / 3.425 | 2.075 / 3.357 | 3.335 / 3.370 |
-| Fibonacci ADD/SWAP | 117,600 | 319.76 | 36.47 | 75.84 | 0.368 / 0.370 | 3.224 / 3.929 | 1.551 / 1.599 |
-| SSTORE loop | 56,665,720 | 77,359 | 17,124 | 64,412 | 0.733 / 0.752 | 3.309 / 4.147 | 0.880 / 0.890 |
-| ERC-20-like storage | 467,200 | 1,783.96 | 453.47 | 1,270.91 | 0.262 / 0.271 | 1.030 / 1.193 | 0.368 / 0.381 |
-| CREATE | 10,243,520 | 36,573 | 7,670 | 17,977 | 0.280 / 0.287 | 1.335 / 1.421 | 0.570 / 0.578 |
-| Nested CALL | 380,480 | 638.31 | 228.60 | 410.25 | 0.596 / 0.610 | 1.664 / 1.973 | 0.927 / 0.951 |
+| ADD loop | 440,000 | 589.07 | 112.09 | 219.87 | 0.747 / 0.754 | 3.926 / 4.300 | 2.001 / 2.020 |
+| KECCAK256 loop | 352,600 | 182.59 | 170.72 | 106.31 | 1.931 / 1.936 | 2.065 / 2.308 | 3.317 / 3.394 |
+| Fibonacci ADD/SWAP | 117,600 | 296.31 | 37.53 | 75.97 | 0.397 / 0.406 | 3.133 / 3.418 | 1.548 / 1.580 |
+| SSTORE loop | 56,665,720 | 85,415 | 17,177 | 63,942 | 0.663 / 0.693 | 3.299 / 3.495 | 0.886 / 0.911 |
+| ERC-20-like storage | 467,200 | 1,948.49 | 431.98 | 1,219.38 | 0.240 / 0.247 | 1.082 / 1.157 | 0.383 / 0.397 |
+| CREATE | 10,243,520 | 44,839 | 7,764 | 17,839 | 0.228 / 0.233 | 1.319 / 1.627 | 0.574 / 0.602 |
+| Nested CALL | 380,480 | 803.23 | 229.91 | 406.30 | 0.474 / 0.509 | 1.655 / 1.961 | 0.936 / 0.967 |
 
-On these interpreter workloads, the Rattle O3 build is ahead of Geth and revm on ADD, Fibonacci, SSTORE, ERC-20 storage, CREATE, and CALL. Geth is ahead on the KECCAK256 loop. revm is close to rattle-eth on that loop.
+On these interpreter workloads, the Rattle O3 build leads Geth and revm on all 7 workloads, including the KECCAK256 loop.
 
 ## Block execution
 
 The block timer includes sender recovery, transaction execution, and, for rattle-eth and Geth, the post-state root. revm's block bench checks gas and the sender nonce and does not compute an MPT state root.
 
+### 8 transfers, 20 executions
+
 | Client | Median ms | p95 ms | p99 ms | Median Mgas/s | Root |
 |---|---:|---:|---:|---:|---|
-| rattle-eth | 3,463.910 | 3,506.648 | 3,506.648 | 0.970 | matches Geth |
-| Geth | 7.049 | 7.096 | 7.096 | 476.660 | `c7d05c6a…5136` |
-| revm | 23.256 | 30.784 | 30.784 | 144.477 | not computed |
+| rattle-eth | 15.209 | 15.322 | 15.322 | 220.92 | matches Geth |
+| Geth | 7.134 | 7.437 | 7.437 | 471.00 | `c7d05c6a…5136` |
+| revm | 23.167 | 25.136 | 25.136 | 145.03 | not computed |
 
-rattle-eth's block time is dominated by `ecrecover`. Twenty blocks of eight recoveries are 160 recoveries. At 46.21 recoveries/s that is about 3.46 s, which matches the measured block median. The EVM and state-root work is a small part of that interval.
+rattle-eth finishes this block ahead of revm. Geth remains ahead. The 20-block median is 15.209 ms, and the 10 ms target for this fixture is still open. Sender recovery is still the largest part of the interval: the repeated-signature `ecrecover` bench is 17,519 ops/s, and the eight fixture signatures change on every recovery.
+
+### 50 transfers, 20 executions
+
+| Client | Median ms | p95 ms | Median Mgas/s | Root |
+|---|---:|---:|---:|---|
+| rattle-eth | 97.164 | 97.404 | 216.13 | matches Geth |
+| Geth | 42.832 | 43.172 | 490.28 | `93898888…9355` |
+| revm | 145.445 | 146.217 | 144.38 | not computed |
+
+Gas for the 20 executions is 21,000,000 on every client. rattle-eth is ahead of revm and behind Geth on this larger block as well.
 
 ## Primitives
 
 | Primitive | rattle-eth | Geth | revm |
 |---|---:|---:|---:|
-| Keccak-256, MB/s | 379.03 | 474.55 | 454.17 |
-| Keccak median / p95 ms | 54.032 / 55.499 | 43.157 / 43.358 | 45.093 / 46.388 |
-| RLP encode+decode, MB/s | 831.18 | 111.69 | not measured |
-| RLP median / p95 ms | 2.575 / 2.826 | 19.160 / 22.906 | not measured |
-| MPT 1,000 inserts + root, ms | 0.375 | 0.502 | not measured |
-| MPT p95 ms | 0.386 | 0.631 | not measured |
-| `ecrecover`, ops/s | 46.21 | 33,863 | 7,262 |
-| `ecrecover` median / p95 ms | 4,327.818 / 4,334.235 | 5.906 / 5.935 | 27.539 / 30.277 |
+| Keccak-256, MB/s | 586.93 | 475.64 | 457.27 |
+| Keccak median / p95 ms | 34.894 / 35.073 | 43.058 / 44.209 | 44.788 / 46.028 |
+| RLP encode+decode, MB/s | 842.68 | 115.80 | not measured |
+| RLP median / p95 ms | 2.540 / 2.565 | 18.479 / 18.671 | not measured |
+| MPT 1,000 inserts + root, ms | 0.331 | 0.486 | not measured |
+| MPT p95 ms | 0.339 | 0.746 | not measured |
+| `ecrecover`, ops/s | 17,518.59 | 33,961.15 | 7,265.19 |
+| `ecrecover` median / p95 ms | 11.416 / 11.428 | 5.889 / 5.918 | 27.529 / 27.740 |
 
-revm has no RLP or MPT implementation in this harness. The RLP payload length used for MB/s is 107 bytes, the encoded size printed by the Geth harness.
+revm has no RLP or MPT implementation in this harness. The RLP payload length used for MB/s is 107 bytes, the encoded size printed by the Geth harness. Keccak-256 is above 500 MB/s and ahead of both reference clients. `ecrecover` is ahead of revm and behind Geth.
 
 ## System metrics
 
 | Metric | rattle-eth | Geth | Reth | revm bench |
 |---|---:|---:|---:|---:|
-| Client binary bytes | 823,968 | 66,710,360 | 135,808,840 | 2,394,736 bench binary |
-| Peak RSS, KiB, same workload command | 12,696 | 18,060 for `geth-bench` | 45,480 for `reth --version` | 12,696 |
-| Cold startup median | 0.140 ms | 20.295 ms for `geth version` | 7.772 ms | 0.555 ms for the bench `noop` |
-| Compile time | 0.511 s dev, 1.141 s O3 | official binary; harness `go build` 0.928 s | official binary | clean release 14.974 s |
+| Client binary bytes | 1,050,856 | 66,710,360 | 135,808,840 | 2,394,736 bench binary |
+| Peak RSS, KiB, same workload command | 13,172 | 22,096 for `geth-bench` | 44,792 for `reth --version` | 13,172 |
+| Cold startup median | 0.179 ms | 20.303 ms for `geth version` | 7.832 ms | 0.535 ms for the bench `noop` |
+| Compile time | 0.579 s dev, 1.411 s O3 | official binary; harness `go build` 0.928 s | official binary | clean release 14.974 s |
 
 `geth-bench` and `revm-bench` are harnesses, not the full clients. Their RSS and startup are the numbers for the timed EVM process. Full Geth and Reth RSS and startup are the `version` commands.
 
-The proof-checked `bazel build //verified` took 414 s on a Bazel cache that already held the standard-library proof actions from the previous attempt. That earlier attempt took 1,188 s and failed on one unproved overflow goal, which was then given a `requires` bound.
+The proof-checked `bazel build //verified` took 414 s on a Bazel cache that already held the standard-library proof actions from the previous attempt. The expanded helper crate in this pass completed `bazel build //verified` successfully.
 
-A `rustc -C opt-level=3` build of the same `.rs` sources took 1.868 s. That binary is a dialect check, not a Rattle measurement.
+A `rustc -C opt-level=3` build of the same `.rs` sources took 7.564 s. That binary is a dialect check, not a Rattle measurement.
 
 ## Formal verification
 
@@ -133,8 +161,16 @@ The proved helpers are:
 - `gas_charge`: `ensures` that `Some left` means `gas = cost + left`, and `None` means `gas < cost`
 - `memory_words`: `requires` that `bytes <= 2^64 - 32`, and `ensures` that the result equals `(bytes + 31) / 32`
 - `all_but_one_64th`: `ensures` that the result equals `gas - gas / 64`
+- `u64_add_fits`: `ensures` that the result equals `a <= 2^64 - 1 - b`
+- `u64_sub_fits`: `ensures` that the result equals `b <= a`
+- `u64_add_carry_fits`: `requires` that `carry <= 1`, and `ensures` that the sum with carry fits in `u64`
+- `rlp_short_string`: `ensures` that the result equals `header < 128`
+- `rlp_short_payload`: `requires` a short-string header in `128..184`, and `ensures` that the payload length is `header - 128` and less than 56
+- `keccak_absorb_fits`: `requires` that `filled <= 136`, and `ensures` that `take` fits in the remaining rate
+- `keccak_pad_index`: `requires` that `filled < 136`, and `ensures` that the pad index equals `filled` and is inside the rate
+- `jumpdest_ok`: `ensures` that the destination is marked and inside the code
 
-The execution client itself stays in the Rust dialect, where overflow and bounds checks panic. Rattle's documentation says an unproved build carries no semantic guarantee. The benchmark binary is that unproved O3 build.
+The execution client itself stays in the Rust dialect, where overflow and bounds checks panic. The benchmark build compiles `src/main.rs` as one unproved crate, so the proved helpers are checked on their own and are not linked into the timed binary. Rattle's documentation says an unproved build carries no semantic guarantee. The benchmark binary is that unproved O3 build.
 
 ## Gaps
 
@@ -142,7 +178,7 @@ The execution client itself stays in the Rust dialect, where overflow and bounds
 - `BLOCKHASH` returns a supplied ancestor hash inside the 256-block window, and zero when no ancestor hashes are supplied. There is no chain database.
 - There is no persistent database, p2p stack, or Engine API.
 - JSON-RPC is a small HTTP/1.1 subset. `eth_chainId` returns `0x1` on the O3 binary.
-- secp256k1 is a portable Jacobian implementation. Recovery is about 46 ops/s, against about 33,900 ops/s for Geth and 7,300 ops/s for k256. It is not constant-time.
+- secp256k1 uses 4×64-limb field arithmetic, Jacobian coordinates, GLV decomposition, width-5 wNAF, and a precomputed generator table. Recovery is 17,519 ops/s, against 33,961 ops/s for Geth and 7,265 ops/s for k256. The 8-transfer block median is 15.209 ms, against 7.134 ms for Geth and 23.167 ms for revm. Recovery is variable-time.
 - The EVM is an interpreter.
 - RLP quantities in JSON may have an odd number of hex digits. `u256_from_hex` left-pads those quantities before decoding.
 

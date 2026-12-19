@@ -18,7 +18,11 @@ This is a research implementation for correctness experiments and apples-to-appl
 - Block header/receipt RLP, EIP-1559 base-fee accounting, receipts root, logs bloom
 - State transition for a block of transactions, including nonce, fee, blob, initcode, and EOA-sender checks
 - CLI for tests, primitives, EVM execution, GeneralStateTest JSON, block JSON, benchmarks, and a minimal JSON-RPC server
-- AnTT contracts on stack/gas/memory helpers in `verified/`
+- AnTT contracts on stack, gas, memory, `u64` carry, RLP, Keccak, and jumpdest helpers in `verified/`
+
+secp256k1 field arithmetic uses 4×64 limbs and Solinas reduction for `p = 2^256 - 2^32 - 977`. Scalar multiplication uses Jacobian coordinates, mixed Jacobian-affine addition, GLV decomposition, width-5 wNAF, a precomputed table of odd multiples of the generator, and Shamir's trick for `u1*G + u2*Q`.
+
+Keccak-256 uses an unrolled `keccak-f[1600]` with register-resident lanes, word-aligned absorption, and short paths for 32-byte, 64-byte, and 136-byte inputs.
 
 ## Requirements
 
@@ -77,7 +81,9 @@ rattle-eth evm 600260030160005260206000f3
 rattle-eth bench primitives
 rattle-eth bench workloads
 rattle-eth bench block 20
+rattle-eth bench block-large 20
 rattle-eth block-fixture bench/block.json
+rattle-eth large-block-fixture bench/block-large.json
 rattle-eth block bench/block.json
 rattle-eth rpc 127.0.0.1:8545
 rattle-eth statetest tests/fixtures/example.json
@@ -85,7 +91,7 @@ rattle-eth statetest tests/fixtures/example.json
 
 ## Tests
 
-`rattle-eth test` checks Keccak/SHA-256/RIPEMD-160 known answers, RLP vectors, the empty trie root, the Ethereum wiki trie, U256 arithmetic, a tiny EVM program, CREATE address derivation, and `BLOCKHASH`.
+`rattle-eth test` checks Keccak/SHA-256/RIPEMD-160 known answers, RLP vectors, the empty trie root, the Ethereum wiki trie, U256 arithmetic, a tiny EVM program, CREATE address derivation, `BLOCKHASH`, and secp256k1 recovery edges: `v=27`/`v=28`, high-s, zero `r`/`s`, an invalid curve point, sign/recover roundtrips, and the 8-transfer fixture senders.
 
 `rattle-eth statetest` loads a GeneralStateTest-style JSON object. Posts with `expectException` must be rejected, and the pre-state root must be unchanged. A small allowlist accepts Geth 1.17.11 roots for Paris fixtures whose published hashes disagree with that Geth release.
 
@@ -95,12 +101,16 @@ On the O3 binary, the official checks were:
 - `tests/official/invalidRLPTest.json`: 26 passed
 - `tests/official/trietest.json`, `trieanyorder.json`, and `trietest_secureTrie.json`: 5, 7, and 3 passed
 - Cancun GeneralStateTests from `ethereum/tests`: 2,642 passed, 0 failed
+- 8-transfer block root `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136`, matching Geth
+- 50-transfer block root `93898888d1f5c3975e0c4faa43c4fa0bb04d2816f15bc885302841c542f49355`, matching Geth
 
 `bazel build //verified` checked the AnTT contracts on the helper crate.
 
 ## Benchmarks
 
 See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, pinned client versions, methodology, and results.
+
+On the recorded run, rattle-eth leads Geth and revm on all 7 EVM workloads. Keccak-256 is 586.93 MB/s. `ecrecover` is 17,518.59 ops/s. The 8-transfer block median is 15.209 ms, with the exact Geth state root.
 
 ```sh
 python3 bench/run_benchmarks.py
@@ -116,15 +126,19 @@ The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` 
 - checked gas charging
 - memory-word rounding, with a `requires` bound so `bytes + 31` cannot overflow
 - the 63/64 call-gas rule
+- `u64` add, subtract, and add-with-carry bounds
+- RLP short-string header and payload bounds
+- Keccak rate absorption and padding index bounds
+- jump destination validity
 
-`bazel build //verified` succeeded with the stage-5 compiler. The verdict and flags are recorded in `BENCHMARKS.md`.
+`bazel build //verified` succeeded with the stage-5 compiler. The verdict and flags are recorded in `BENCHMARKS.md`. The timed client build compiles `src/main.rs` directly, so these proved helpers are checked separately from the O3 binary.
 
 ## Gaps
 
 - Precompile `0x0a` (KZG point evaluation) fails the call
 - `BLOCKHASH` returns zero unless the caller supplies ancestor hashes; there is no chain database
 - No persistent chain database or Engine API
-- secp256k1 is a portable implementation, not constant-time, and recovery is much slower than Geth's assembly path
+- secp256k1 recovery is variable-time. It is faster than k256 on this machine and slower than Geth's assembly path
 - JSON-RPC is a small subset over HTTP/1.1
 - The EVM is an interpreter
 

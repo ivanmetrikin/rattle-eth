@@ -93,6 +93,7 @@ pub fn run_all() -> i32 {
     failed += run_evm_keccak();
     failed += run_create_address();
     failed += run_blockhash();
+    failed += run_secp_edges();
 
     if failed == 0 {
         println!("all tests passed");
@@ -193,6 +194,161 @@ fn run_create_address() -> i32 {
         &hex::encode(&addr),
         "cd234a471b72ba2f1ccf0a70fcaba648a5eecd8d",
     )
+}
+
+fn run_secp_edges() -> i32 {
+    let mut failed = 0;
+    let secret = U256::from_u64(0x1234_5678_9abc_def0);
+    let msg = keccak256(b"rattle-eth-bench");
+    let (recid, r, s) = crate::secp256k1::sign(&msg, secret);
+    let Some(addr) = crate::secp256k1::ecrecover(&msg, recid, r, s) else {
+        println!("FAIL secp recover signed message");
+        return 1;
+    };
+    if recid > 1 {
+        println!("FAIL secp recid {recid}");
+        failed += 1;
+    } else {
+        println!("ok secp v={}", 27 + recid);
+    }
+    let mut saw27 = recid == 0;
+    let mut saw28 = recid == 1;
+    let mut probe = 1u64;
+    while probe < 8 && !(saw27 && saw28) {
+        let (rid, rr, ss) = crate::secp256k1::sign(&msg, U256::from_u64(probe));
+        if rid == 0 {
+            saw27 = crate::secp256k1::ecrecover(&msg, rid, rr, ss).is_some();
+        }
+        if rid == 1 {
+            saw28 = crate::secp256k1::ecrecover(&msg, rid, rr, ss).is_some();
+        }
+        probe += 1;
+    }
+    if saw27 && saw28 {
+        println!("ok secp v=27 and v=28");
+    } else {
+        println!("FAIL secp missing v=27 or v=28");
+        failed += 1;
+    }
+    let v = 27 + recid as u64;
+    match crate::secp256k1::recover_address(&msg, v, r, s) {
+        Some(got) if got == addr => println!("ok secp recover v={v}"),
+        _ => {
+            println!("FAIL secp recover v={v}");
+            failed += 1;
+        }
+    }
+    // The other recovery id must not reproduce the same key for this signature.
+    let other = recid ^ 1;
+    if crate::secp256k1::ecrecover(&msg, other, r, s) == Some(addr) {
+        println!("FAIL secp wrong recid recovered the signer");
+        failed += 1;
+    } else {
+        println!("ok secp wrong recid");
+    }
+
+    let n = U256::from_be_bytes(
+        &hex::decode("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141").unwrap(),
+    );
+    let high_s = n.wrapping_sub(s);
+    let high_recid = recid ^ 1;
+    match crate::secp256k1::ecrecover(&msg, high_recid, r, high_s) {
+        Some(got) if got == addr => println!("ok secp high-s"),
+        _ => {
+            println!("FAIL secp high-s");
+            failed += 1;
+        }
+    }
+
+    if crate::secp256k1::ecrecover(&msg, recid, U256::ZERO, s).is_some()
+        || crate::secp256k1::ecrecover(&msg, recid, r, U256::ZERO).is_some()
+    {
+        println!("FAIL secp zero r/s");
+        failed += 1;
+    } else {
+        println!("ok secp zero r/s");
+    }
+    if crate::secp256k1::ecrecover(&msg, recid, n, s).is_some()
+        || crate::secp256k1::ecrecover(&msg, 4, r, s).is_some()
+    {
+        println!("FAIL secp out-of-range signature");
+        failed += 1;
+    } else {
+        println!("ok secp out-of-range signature");
+    }
+
+    // x = 5 is not a secp256k1 x-coordinate, so recovery must fail.
+    if crate::secp256k1::ecrecover(&msg, 0, U256::from_u64(5), s).is_some() {
+        println!("FAIL secp point at infinity / invalid x");
+        failed += 1;
+    } else {
+        println!("ok secp invalid curve x");
+    }
+
+    let secret_fixture = U256::from_u64(0x1111_2222_3333_4444);
+    if let Some((x, y)) = crate::secp256k1::public_key(secret_fixture) {
+        let mut pk = [0u8; 64];
+        pk[..32].copy_from_slice(&x);
+        pk[32..].copy_from_slice(&y);
+        let hash = keccak256(&pk);
+        let got = hex::encode(&hash[12..]);
+        if got == "4408ceda6af180f0e19bb0953b8cf498c302bd13" {
+            println!("ok secp public key");
+        } else {
+            println!("FAIL secp public key {got}");
+            failed += 1;
+        }
+    } else {
+        println!("FAIL secp public key missing");
+        failed += 1;
+    }
+    let mut sign_fail = 0;
+    for n in 1..12u64 {
+        let m = keccak256(&[n as u8; 32]);
+        let (rid, rr, ss) = crate::secp256k1::sign(&m, secret_fixture);
+        match crate::secp256k1::ecrecover(&m, rid, rr, ss) {
+            Some(got) if hex::encode(&got) == "4408ceda6af180f0e19bb0953b8cf498c302bd13" => {}
+            _ => {
+                sign_fail += 1;
+            }
+        }
+    }
+    if sign_fail == 0 {
+        println!("ok secp sign roundtrip");
+    } else {
+        println!("FAIL secp sign roundtrip {sign_fail}");
+        failed += 1;
+    }
+
+    let fixture = std::fs::read_to_string("bench/block.json").unwrap_or_default();
+    if let Ok(json) = crate::json::parse(&fixture) {
+        let expect = json
+            .get("sender")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_start_matches("0x")
+            .to_string();
+        let mut recovered = 0;
+        if let Some(txs) = json.get("txs").and_then(|v| v.as_array()) {
+            for tx in txs {
+                let raw = hex::decode(tx.as_str().unwrap_or("")).unwrap_or_default();
+                match crate::tx::Transaction::decode(&raw).and_then(|t| t.sender()) {
+                    Ok(sender) if hex::encode(&sender) == expect => recovered += 1,
+                    _ => {}
+                }
+            }
+        }
+        if recovered == 8 {
+            println!("ok secp block recoveries");
+        } else {
+            println!("FAIL secp block recoveries {recovered}");
+            failed += 1;
+        }
+    } else {
+        println!("FAIL secp block fixture");
+        failed += 1;
+    }
+    failed
 }
 
 fn run_blockhash() -> i32 {

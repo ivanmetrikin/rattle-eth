@@ -421,6 +421,68 @@ impl<'a> Interpreter<'a> {
                 };
             }
             let op = frame.code[frame.pc];
+            if op == 0x60 {
+                if frame.gas < 3 {
+                    return oog(start_gas);
+                }
+                frame.gas -= 3;
+                frame.pc += 1;
+                let imm = if frame.pc < frame.code.len() {
+                    let b = frame.code[frame.pc];
+                    frame.pc += 1;
+                    b
+                } else {
+                    0
+                };
+                if frame.stack.len() >= 1024 {
+                    return fail_used(start_gas, frame.gas);
+                }
+                frame.stack.push(U256::from_u64(imm as u64));
+                continue;
+            }
+            if op == 0x50 {
+                if frame.gas < 2 {
+                    return oog(start_gas);
+                }
+                frame.gas -= 2;
+                frame.pc += 1;
+                if frame.stack.pop().is_none() {
+                    return fail_used(start_gas, frame.gas);
+                }
+                continue;
+            }
+            if op == 0x20 {
+                if frame.gas < 30 {
+                    return oog(start_gas);
+                }
+                frame.gas -= 30;
+                frame.pc += 1;
+                let Some(offset) = frame.stack.pop() else {
+                    return fail_used(start_gas, frame.gas);
+                };
+                let Some(len) = frame.stack.pop() else {
+                    return fail_used(start_gas, frame.gas);
+                };
+                if !len.is_zero() && len.as_usize().is_none() {
+                    return oog(start_gas);
+                }
+                let words = len.low_u64().saturating_add(31) / 32;
+                let extra = 6u64.saturating_mul(words).saturating_add(mem_cost_delta(&frame, offset, len));
+                if frame.gas < extra {
+                    return oog(start_gas);
+                }
+                frame.gas -= extra;
+                expand_mem(&mut frame, offset, len);
+                let hash = match keccak_memory(&frame, offset, len) {
+                    Ok(h) => h,
+                    Err(_) => return oog(start_gas),
+                };
+                if frame.stack.len() >= 1024 {
+                    return fail_used(start_gas, frame.gas);
+                }
+                frame.stack.push(U256::from_be_bytes(&hash));
+                continue;
+            }
             match self.step(&mut frame, op, start_gas) {
                 Step::Continue => {}
                 Step::Halt(result) => return result,
@@ -604,11 +666,11 @@ impl<'a> Interpreter<'a> {
                 }
                 frame.gas -= extra;
                 expand_mem(frame, offset, len);
-                let data = match mem_load(frame, offset, len) {
-                    Ok(d) => d,
+                let hash = match keccak_memory(frame, offset, len) {
+                    Ok(h) => h,
                     Err(_) => return Step::Halt(oog(start_gas)),
                 };
-                push!(U256::from_be_bytes(&keccak256(&data)));
+                push!(U256::from_be_bytes(&hash));
             }
             0x30 => push!(addr_u256(&frame.address)),
             0x31 => {
@@ -1328,6 +1390,24 @@ fn expand_mem(frame: &mut Frame, offset: U256, len: U256) {
     let new_len = words * 32;
     if new_len > frame.memory.len() {
         frame.memory.resize(new_len, 0);
+    }
+}
+
+fn keccak_memory(frame: &Frame, offset: U256, len: U256) -> Result<[u8; 32], ()> {
+    if len.is_zero() {
+        return Ok(keccak256(&[]));
+    }
+    let off = offset.as_usize().ok_or(())?;
+    let l = len.as_usize().ok_or(())?;
+    let end = off.checked_add(l).ok_or(())?;
+    if end <= frame.memory.len() {
+        if l == 32 {
+            Ok(crate::keccak::keccak256_32_slice(&frame.memory[off..end]))
+        } else {
+            Ok(keccak256(&frame.memory[off..end]))
+        }
+    } else {
+        Err(())
     }
 }
 

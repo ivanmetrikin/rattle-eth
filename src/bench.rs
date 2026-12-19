@@ -14,6 +14,7 @@ pub fn run(name: &str, iters: u64) {
         "evm-keccak" => bench_evm_keccak(iters),
         "ecrecover" => bench_ecrecover(iters),
         "block" => bench_block(iters),
+        "block-large" => bench_block_path("bench/block-large.json", iters, "block-50-transfers"),
         "workloads" => bench_workloads("bench/workloads.json", iters),
         "primitives" => {
             bench_keccak(20_000);
@@ -277,9 +278,16 @@ fn bench_one_workload(name: &str, item: &crate::json::Json, code: &[u8], gas: u6
 }
 
 fn bench_block(blocks: u64) {
-    let path = "bench/block.json";
+    bench_block_path("bench/block.json", blocks, "block-8-transfers");
+}
+
+fn bench_block_path(path: &str, blocks: u64, label: &str) {
     if std::fs::read_to_string(path).is_err() {
-        write_block_fixture(path).expect("block fixture");
+        if path.ends_with("block-large.json") {
+            write_large_block_fixture(path).expect("large block fixture");
+        } else {
+            write_block_fixture(path).expect("block fixture");
+        }
     }
     let text = std::fs::read_to_string(path).expect("block fixture");
     let json = crate::json::parse(&text).expect("block json");
@@ -306,7 +314,7 @@ fn bench_block(blocks: u64) {
     let secs = nanos as f64 / 1e9;
     let mgas = (gas_total as f64) / secs / 1e6;
     report(
-        "block-8-transfers",
+        label,
         blocks,
         nanos,
         &format!(
@@ -314,6 +322,37 @@ fn bench_block(blocks: u64) {
             crate::hex::encode(&last)
         ),
     );
+}
+
+pub fn write_large_block_fixture(path: &str) -> Result<(), String> {
+    let secret = U256::from_u64(0x1111_2222_3333_4444);
+    let hash = keccak256(b"sender");
+    let (recid, r, s) = crate::secp256k1::sign(&hash, secret);
+    let sender = crate::secp256k1::ecrecover(&hash, recid, r, s).ok_or_else(|| String::from("sender"))?;
+    let mut txs = String::new();
+    for nonce in 0..50u64 {
+        let to = if nonce % 2 == 0 { [0x66u8; 20] } else { [0x77u8; 20] };
+        let raw = crate::sign_legacy(
+            nonce,
+            U256::from_u64(2),
+            21_000,
+            Some(to),
+            U256::from_u64(1),
+            &[],
+            secret,
+        );
+        if nonce > 0 {
+            txs.push(',');
+        }
+        txs.push_str(&format!("\"0x{}\"", crate::hex::encode(&raw)));
+    }
+    let body = format!(
+        "{{\n  \"sender\": \"0x{}\",\n  \"pre\": {{\n    \"0x{}\": {{ \"nonce\": \"0x0\", \"balance\": \"0x3b9aca00\", \"code\": \"0x\", \"storage\": {{}} }}\n  }},\n  \"header\": {{\n    \"coinbase\": \"0xcececececececececececececececececececece\",\n    \"number\": \"0x1\",\n    \"gasLimit\": \"0x1c9c380\",\n    \"timestamp\": \"0x1\",\n    \"baseFee\": \"0x1\",\n    \"currentCoinbase\": \"0xcececececececececececececececececececece\",\n    \"currentNumber\": \"0x1\",\n    \"currentGasLimit\": \"0x1c9c380\",\n    \"currentTimestamp\": \"0x1\",\n    \"currentBaseFee\": \"0x1\"\n  }},\n  \"txs\": [{}]\n}}\n",
+        crate::hex::encode(&sender),
+        crate::hex::encode(&sender),
+        txs
+    );
+    std::fs::write(path, body).map_err(|e| format!("{e}"))
 }
 
 pub fn write_block_fixture(path: &str) -> Result<(), String> {

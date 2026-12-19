@@ -73,6 +73,20 @@ fn main() {
             );
             0
         }
+        "large-block-fixture" => {
+            let path = if args.len() > 2 {
+                args[2].as_str()
+            } else {
+                "bench/block-large.json"
+            };
+            match bench::write_large_block_fixture(path) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
         "block-fixture" => {
             let path = if args.len() > 2 {
                 args[2].as_str()
@@ -137,9 +151,11 @@ fn print_usage() {
     println!("  rattle-eth statetest <file.json>");
     println!("  rattle-eth block <file.json>");
     println!("  rattle-eth block-fixture [file.json]");
+    println!("  rattle-eth large-block-fixture [file.json]");
     println!("  rattle-eth rlptest <file.json>");
     println!("  rattle-eth trietest <file.json> [--secure]");
     println!("  rattle-eth bench [name] [iters]");
+    println!("  rattle-eth bench block-large 20");
     println!("  rattle-eth rpc [addr]");
 }
 
