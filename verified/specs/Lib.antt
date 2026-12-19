@@ -1,0 +1,16 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb, leb
+from std.Bool use cond, true, false
+from RattleGenerated.Prelude use Bool, Option, Some, None, ◌≡◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+
+abbrev pub can_push : ℕ → Bool
+can_push len = ltb len 1024
+
+abbrev pub can_pop : ℕ → ℕ → Bool
+can_pop len n = leb n len
+
+abbrev pub words_for : ℕ → ℕ
+words_for bytes = (bytes + 31) / 32
+
+abbrev pub words_fit : ℕ → Bool
+words_fit bytes = leb bytes 18446744073709551584

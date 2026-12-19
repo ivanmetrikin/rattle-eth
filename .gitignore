@@ -1,0 +1,14 @@
+/bazel-*
+/build/
+/.rattle-cache/
+*.rti
+*.o
+target/
+third_party/
+bench/results/*.json
+bench/results/*.txt
+!bench/results/latest.json
+!bench/results/system.json
+!bench/results/machine.txt
+bench/geth-bench/geth-bench
+.DS_Store

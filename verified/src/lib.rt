@@ -1,0 +1,47 @@
+//! Formally specified helpers for EVM stack and gas bounds.
+//! Built with proof checking; see BENCHMARKS.md for the verdict flags.
+
+#![targets("x86_64-linux")]
+
+pub const STACK_LIMIT: usize = 1024;
+
+#[total]
+pub fn stack_can_push(len: usize) -> bool
+    ensures { result ≡ specs.can_push len }
+{
+    len < STACK_LIMIT
+}
+
+#[total]
+pub fn stack_can_pop(len: usize, n: usize) -> bool
+    ensures { result ≡ specs.can_pop len n }
+{
+    n <= len
+}
+
+#[total]
+pub fn gas_charge(gas: u64, cost: u64) -> Option<u64>
+    ensures some { (left : ℕ) → result ≡ Some left → gas ≡ cost + left }
+    ensures none { result ≡ None → gas < cost }
+{
+    if gas < cost {
+        None
+    } else {
+        Some(gas - cost)
+    }
+}
+
+#[total]
+pub fn memory_words(bytes: usize) -> usize
+    requires { specs.words_fit bytes ≡ true }
+    ensures { result ≡ specs.words_for bytes }
+{
+    (bytes + 31) / 32
+}
+
+#[total]
+pub fn all_but_one_64th(gas: u64) -> u64
+    ensures { result ≡ gas - gas / 64 }
+{
+    gas - gas / 64
+}
