@@ -2,7 +2,7 @@
 
 An Ethereum execution-layer client written in [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like, dependently typed systems language.
 
-This is a research implementation for correctness experiments and apples-to-apples benchmarking against Geth and Reth/revm. It is not a production node: there is no p2p stack, no persistent database, and no consensus client.
+This is a research implementation for correctness experiments and apples-to-apples benchmarking against Geth and Reth/revm. It can run as a Hoodi or Sepolia execution node: KZG point evaluation, a persistent chain database, JWT Engine API, core `eth_*` JSON-RPC, RLPx, the `eth/69` wire protocol, and discv4. It is not a production node. Reorgs are rejected, blob bodies are not stored for `engine_getBlobs`, and Sepolia history before the merge is not executed.
 
 ## What is implemented
 
@@ -17,8 +17,9 @@ This is a research implementation for correctness experiments and apples-to-appl
 - Prague: EIP-7702 set-code transactions, EIP-2537 BLS12-381 precompiles, EIP-2935 historical block hashes, EIP-7623 calldata floor, and execution requests
 - Osaka: `CLZ`, `P256VERIFY`, ModExp bounds and gas, the transaction gas cap, blob base-fee bounds, and the RLP block size limit
 - Amsterdam: block-level access lists, `SLOTNUM`, `SWAPN`/`DUPN`/`EXCHANGE`, transfer logs, gas accounting without refunds, contract-size and intrinsic-gas updates, and the SELFDESTRUCT burn removal
-- `BLOCKHASH` returns a supplied ancestor hash inside the 256-block window, and zero otherwise
-- Precompiles `0x01`–`0x11` and `0x100`: `ecrecover`, SHA-256, RIPEMD-160, identity, modexp, bn256, Blake2f, BLS12-381, and P256VERIFY
+- `BLOCKHASH` reads the canonical chain database for the 256-block ancestor window
+- Precompiles `0x01`–`0x11` and `0x100`: `ecrecover`, SHA-256, RIPEMD-160, identity, modexp, bn256, Blake2f, KZG point evaluation, BLS12-381, and P256VERIFY
+- Cancun execution applies the EIP-4788 beacon-roots system call before transactions. Prague and later also apply the EIP-2935 history-storage call
 - Block header/receipt RLP, EIP-1559 base-fee accounting, receipts root, logs bloom
 - State transition for a block of transactions, including nonce, fee, blob, initcode, and EOA-sender checks
 - CLI for tests, primitives, EVM execution, GeneralStateTest JSON, block JSON, benchmarks, and a minimal JSON-RPC server
@@ -93,7 +94,14 @@ rattle-eth large-block-fixture bench/block-large.json
 rattle-eth block bench/block.json
 rattle-eth rpc 127.0.0.1:8545
 rattle-eth statetest tests/fixtures/example.json
+rattle-eth kzg /tmp/execution-specs/tests/cancun/eip4844_blobs/point_evaluation_vectors/go_kzg_4844_verify_kzg_proof.json
+rattle-eth genesis-check hoodi
+rattle-eth node --network hoodi --datadir /tmp/rattle-hoodi --http 127.0.0.1:8545 --authrpc 127.0.0.1:8551 --jwt /tmp/rattle-hoodi/jwt.hex --port 30303
+rattle-eth probe --network hoodi
+rattle-eth probe --network hoodi --peer HOST:30303 --pubkey HEX --datadir /tmp/rattle-probe
 ```
+
+`--network hoodi` and `--network sepolia` load `chains/hoodi.json` and `chains/sepolia.json`. `--nodiscover` keeps the RLPx listener and turns off discv4. The Engine API requires a JWT HS256 bearer token.
 
 ## Tests
 
@@ -106,6 +114,7 @@ On the O3 binary, the official checks were:
 - `tests/official/rlptest.json`: 28 passed
 - `tests/official/invalidRLPTest.json`: 26 passed
 - `tests/official/trietest.json`, `trieanyorder.json`, and `trietest_secureTrie.json`: 5, 7, and 3 passed
+- KZG point-evaluation vectors: 122 passed, 0 failed
 - Cancun GeneralStateTests from `ethereum/tests`: 2,642 passed, 0 failed
 - Prague state fixtures: 13,919 passed; Osaka state fixtures: 14,664 passed; Amsterdam state fixtures: 16,907 passed
 - Prague blockchain fixtures: 16,540 passed; Osaka blockchain fixtures: 17,463 passed; Amsterdam blockchain fixtures: 26,417 passed
@@ -126,7 +135,10 @@ On the recorded run, rattle-eth leads Geth 1.17.11 and revm 43.0.3 on all 7 Canc
 
 ```sh
 python3 bench/run_benchmarks.py
+python3 bench/run_node_benchmarks.py
 ```
+
+The node harness imports real Hoodi blocks 1 through 140 into rattle-eth, Geth 1.17.11, and Reth 2.12.1, and checks that every client finishes on the same block hash and state root.
 
 ## Formal verification
 
@@ -148,12 +160,14 @@ The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` 
 
 ## Gaps
 
-- Precompile `0x0a` (KZG point evaluation) fails the call
-- `BLOCKHASH` returns zero unless the caller supplies ancestor hashes; there is no chain database
-- No persistent chain database or Engine API
-- secp256k1 recovery is variable-time. The recorded bench is 34,191.52 ops/s, ahead of Geth and short of 36,000 ops/s
-- JSON-RPC is a small subset over HTTP/1.1
-- The EVM is an interpreter
+- Reorgs return `reorg not supported`. The node extends the current head.
+- `engine_getBlobsV1` and `engine_getBlobsV2` return null for every requested hash. Blob transactions still execute when the payload carries the blob data.
+- A live Hoodi probe imports a bounded prefix from genesis, 315 blocks on the recorded run, and separately verifies the peer tip. It does not catch up to a head millions of blocks ahead.
+- Sepolia discv4 and RLPx tip download work. Executing Sepolia from genesis stops at the first pre-merge block because difficulty and nonce are still set.
+- Two Sepolia bootnodes, `18.168.182.86` and `52.14.151.177`, did not answer discv4 ping. The other five answered.
+- Geth 1.17.11 and Reth 2.12.1 accept an RLPx peer on this post-merge chain and leave the head unchanged until the Engine API advances it. rattle-eth is the client that executes a chain downloaded over `eth/69`.
+- secp256k1 recovery is variable-time. The recorded bench is 34,191.52 ops/s, ahead of Geth and short of 36,000 ops/s.
+- The EVM is an interpreter.
 
 ## License
 

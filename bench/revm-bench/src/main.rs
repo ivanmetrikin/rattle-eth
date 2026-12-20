@@ -13,6 +13,11 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("noop") {
         return;
     }
+    if args.get(1).map(|s| s.as_str()) == Some("kzg") {
+        let iters = args.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(200);
+        bench_kzg(iters);
+        return;
+    }
     if args.get(1).map(|s| s.as_str()) == Some("block")
         || args.get(1).map(|s| s.as_str()) == Some("block-amsterdam")
     {
@@ -396,6 +401,30 @@ fn rlp_encode_list(items: &[Vec<u8>]) -> Vec<u8> {
     }
     out.extend(payload);
     out
+}
+
+fn bench_kzg(iters: u64) {
+    let commitment = hex::decode("a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e").unwrap();
+    let z = hex::decode("564c0a11a0f704f4fc3e8acfe0f8245f0ad1347b378fbf96e206da11a5d36306").unwrap();
+    let y = hex::decode("0000000000000000000000000000000000000000000000000000000000000002").unwrap();
+    let proof = hex::decode("c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").unwrap();
+    let mut input = Vec::new();
+    input.extend_from_slice(&revm_precompile::kzg_point_evaluation::kzg_to_versioned_hash(&commitment));
+    input.extend_from_slice(&z);
+    input.extend_from_slice(&y);
+    input.extend_from_slice(&commitment);
+    input.extend_from_slice(&proof);
+    revm_precompile::kzg_point_evaluation::run(&input, 50_000).expect("kzg fixture");
+    let start = Instant::now();
+    let mut ok = 0u64;
+    for _ in 0..iters {
+        if revm_precompile::kzg_point_evaluation::run(&input, 50_000).is_ok() {
+            ok += 1;
+        }
+    }
+    let nanos = start.elapsed().as_nanos();
+    let per = if iters == 0 { 0 } else { nanos / iters as u128 };
+    println!("kzg: iters={iters} total_ns={nanos} ns_per_op={per} ok={ok}");
 }
 
 fn hex_addr(s: &str) -> revm::primitives::Address {

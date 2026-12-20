@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_LIST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 #[derive(Clone)]
 struct ChangeU64 {
@@ -354,7 +355,17 @@ pub fn finish() -> [u8; 32] {
         ]));
     }
     ITEMS.store(items, Ordering::Relaxed);
-    keccak256(&rlp::encode(&Rlp::List(list)))
+    let encoded = rlp::encode(&Rlp::List(list));
+    {
+        let mut slot = LAST_LIST.lock().unwrap();
+        *slot = encoded.clone();
+    }
+    keccak256(&encoded)
+}
+
+/// RLP encoding of the access list produced by the most recent `finish`.
+pub fn last_encoded() -> Vec<u8> {
+    LAST_LIST.lock().unwrap().clone()
 }
 
 pub fn item_count() -> u64 {

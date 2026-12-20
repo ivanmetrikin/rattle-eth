@@ -7,6 +7,7 @@ use crate::state::State;
 use crate::tx::{self, Transaction, TxType};
 use crate::u256::U256;
 
+#[derive(Clone)]
 pub struct Withdrawal {
     pub index: u64,
     pub validator_index: u64,
@@ -24,6 +25,8 @@ pub struct BlockResult {
     pub requests_hash: [u8; 32],
     pub block_access_list_hash: [u8; 32],
     pub receipts: Vec<Receipt>,
+    pub requests: Vec<Vec<u8>>,
+    pub block_access_list: Vec<u8>,
 }
 
 pub fn execute_block(
@@ -46,9 +49,10 @@ pub fn execute_block_with(
     if fork.is_amsterdam() {
         crate::bal::begin(state);
     }
+    // EIP-4788 applies from Cancun. EIP-2935 history storage applies from Prague.
+    let beacon = header.parent_beacon_block_root.unwrap_or([0u8; 32]);
+    system_call(state, header, fork::BEACON_ROOTS, beacon.to_vec(), false)?;
     if fork.at_least_prague() {
-        let beacon = header.parent_beacon_block_root.unwrap_or([0u8; 32]);
-        system_call(state, header, fork::BEACON_ROOTS, beacon.to_vec(), false)?;
         system_call(state, header, fork::HISTORY_STORAGE, parent_hash.to_vec(), false)?;
     }
     if fork.is_amsterdam() {
@@ -137,8 +141,10 @@ pub fn execute_block_with(
         crate::bal::commit(state);
     }
     let requests_hash = requests_hash(&requests);
+    let mut block_access_list = Vec::new();
     let block_access_list_hash = if fork.is_amsterdam() {
         let hash = crate::bal::finish();
+        block_access_list = crate::bal::last_encoded();
         // EIP-7928: each address and each unique storage key costs 2000 gas
         // against the block gas limit.
         if crate::bal::item_count() > header.gas_limit / 2000 {
@@ -166,6 +172,8 @@ pub fn execute_block_with(
         requests_hash,
         block_access_list_hash,
         receipts,
+        requests,
+        block_access_list,
     })
 }
 

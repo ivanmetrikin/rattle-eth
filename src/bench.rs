@@ -13,6 +13,7 @@ pub fn run(name: &str, iters: u64) {
         "evm-add" => bench_evm_add(iters),
         "evm-keccak" => bench_evm_keccak(iters),
         "ecrecover" => bench_ecrecover(iters),
+        "kzg" => bench_kzg(iters),
         "block" => bench_block(iters),
         "block-large" => bench_block_path("bench/block-large.json", iters, "block-50-transfers"),
         "block-amsterdam" => bench_block_amsterdam(iters),
@@ -42,6 +43,38 @@ pub fn run(name: &str, iters: u64) {
 fn report(name: &str, iters: u64, nanos: u128, extra: &str) {
     let per = if iters == 0 { 0 } else { nanos / iters as u128 };
     println!("{name}: iters={iters} total_ns={nanos} ns_per_op={per} {extra}");
+}
+
+fn bench_kzg(iters: u64) {
+    let commitment = hex_bytes("a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e");
+    let z = hex_bytes("564c0a11a0f704f4fc3e8acfe0f8245f0ad1347b378fbf96e206da11a5d36306");
+    let y = hex_bytes("0000000000000000000000000000000000000000000000000000000000000002");
+    let proof = hex_bytes("c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    let mut input = Vec::new();
+    let mut versioned = crate::sha256::sha256(&commitment);
+    versioned[0] = 0x01;
+    input.extend_from_slice(&versioned);
+    input.extend_from_slice(&z);
+    input.extend_from_slice(&y);
+    input.extend_from_slice(&commitment);
+    input.extend_from_slice(&proof);
+    if crate::bls12::kzg_point_evaluation(&input).is_err() {
+        println!("kzg: invalid fixture");
+        return;
+    }
+    let start = Instant::now();
+    let mut ok = 0u64;
+    for _ in 0..iters {
+        if crate::bls12::kzg_point_evaluation(&input).is_ok() {
+            ok += 1;
+        }
+    }
+    let nanos = start.elapsed().as_nanos();
+    report("kzg", iters, nanos, &format!("ok={ok}"));
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    crate::hex::decode(text).unwrap()
 }
 
 fn bench_keccak(iters: u64) {

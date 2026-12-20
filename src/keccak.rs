@@ -2194,6 +2194,7 @@ fn keccak_finish(state: &mut [u64; 25], tail: &[u8]) -> [u8; 32] {
     squeeze(state)
 }
 
+#[derive(Clone)]
 pub struct Keccak256 {
     state: [u64; 25],
     buf: [u8; 136],

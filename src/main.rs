@@ -5,12 +5,18 @@ mod bls12;
 mod bn256;
 mod block;
 mod bloom;
+mod chainspec;
+mod db;
+mod engine;
 mod evm;
 mod fork;
 mod hex;
 mod json;
 mod keccak;
 mod mpt;
+mod node;
+mod nodecrypto;
+mod p2p;
 mod p256;
 mod precompile;
 mod ripemd160;
@@ -19,6 +25,7 @@ mod rpc;
 mod secp256k1;
 mod secp_g_tables;
 mod sha256;
+mod snappy;
 mod state;
 mod stf;
 mod tests;
@@ -123,6 +130,10 @@ fn main() {
             bench::run(name, iters);
             0
         }
+        "kzg" => cmd_kzg(&args),
+        "genesis-check" => cmd_genesis_check(&args),
+        "node" => cmd_node(&args),
+        "probe" => cmd_probe(&args),
         "rpc" => {
             let addr = if args.len() > 2 {
                 args[2].as_str()
@@ -166,6 +177,263 @@ fn print_usage() {
     println!("  rattle-eth bench [name] [iters]");
     println!("  rattle-eth bench block-large 20");
     println!("  rattle-eth rpc [addr]");
+    println!("  rattle-eth kzg <vectors.json>");
+    println!("  rattle-eth genesis-check <hoodi|sepolia|file.json>");
+    println!("  rattle-eth node --network hoodi|sepolia --datadir DIR [--http ADDR] [--authrpc ADDR] [--jwt PATH] [--port N]");
+    println!("  rattle-eth probe --network hoodi|sepolia [--peer host:port --pubkey HEX]");
+}
+
+fn cmd_kzg(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("kzg needs a vector file");
+        return 1;
+    }
+    let text = match std::fs::read_to_string(&args[2]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let json = match json::parse(&text) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Some(cases) = json.as_array() else {
+        eprintln!("kzg vectors must be an array");
+        return 1;
+    };
+    let mut failed = 0;
+    let mut passed = 0;
+    for case in cases {
+        let input = case.get("input").unwrap();
+        let commitment = hex::decode(input.get("commitment").and_then(|v| v.as_str()).unwrap_or("")).unwrap();
+        let z = hex::decode(input.get("z").and_then(|v| v.as_str()).unwrap_or("")).unwrap();
+        let y = hex::decode(input.get("y").and_then(|v| v.as_str()).unwrap_or("")).unwrap();
+        let proof = hex::decode(input.get("proof").and_then(|v| v.as_str()).unwrap_or("")).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&sha256_commitment(&commitment));
+        blob.extend_from_slice(&z);
+        blob.extend_from_slice(&y);
+        blob.extend_from_slice(&commitment);
+        blob.extend_from_slice(&proof);
+        let expect = matches!(case.get("output"), Some(json::Json::Bool(true)));
+        let got = bls12::kzg_point_evaluation(&blob).is_ok();
+        if got == expect {
+            passed += 1;
+        } else {
+            failed += 1;
+            eprintln!(
+                "kzg mismatch {}",
+                case.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+            );
+        }
+    }
+    println!("kzg vectors passed {passed} failed {failed}");
+    if failed == 0 { 0 } else { 1 }
+}
+
+fn sha256_commitment(commitment: &[u8]) -> [u8; 32] {
+    let mut hashed = sha256::sha256(commitment);
+    hashed[0] = 0x01;
+    hashed
+}
+
+fn cmd_genesis_check(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("genesis-check needs a network or file");
+        return 1;
+    }
+    let spec = if args[2].ends_with(".json") {
+        chainspec::load_genesis_file(&args[2], "custom")
+    } else {
+        chainspec::load_network(&args[2])
+    };
+    match spec {
+        Ok(spec) => {
+            println!("network {}", spec.name);
+            println!("chain_id {}", spec.chain_id);
+            println!("genesis {}", hex::encode_prefixed(&spec.genesis_hash));
+            println!("state_root {}", hex::encode_prefixed(&spec.genesis.state_root));
+            println!("accounts {}", spec.state.accounts.len());
+            let (fork, next) = spec.fork_id(0, spec.genesis_time);
+            println!("fork_id {} next {next}", hex::encode(&fork));
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            return Some(args[i + 1].as_str());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn cmd_node(args: &[String]) -> i32 {
+    let network = flag_value(args, "--network").unwrap_or("hoodi");
+    let datadir = flag_value(args, "--datadir").unwrap_or("/tmp/rattle-eth");
+    let http = flag_value(args, "--http").unwrap_or("127.0.0.1:8545");
+    let authrpc = flag_value(args, "--authrpc").unwrap_or("127.0.0.1:8551");
+    let port = flag_value(args, "--port")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(30303);
+    let spec = match if network.ends_with(".json") {
+        chainspec::load_genesis_file(network, "custom")
+    } else {
+        chainspec::load_network(network)
+    } {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!(
+        "genesis {} state {}",
+        hex::encode_prefixed(&spec.genesis_hash),
+        hex::encode_prefixed(&spec.genesis.state_root)
+    );
+    let node = match node::Node::open(spec.clone(), datadir) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let jwt_path = flag_value(args, "--jwt")
+        .map(|s| String::from(s))
+        .unwrap_or_else(|| format!("{datadir}/jwt.hex"));
+    if !std::fs::exists(&jwt_path).unwrap_or(false) {
+        let secret = nodecrypto::random_bytes(32);
+        let _ = std::fs::write(&jwt_path, hex::encode(&secret));
+    }
+    let secret = match engine::load_jwt(&jwt_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let identity = match p2p::Identity::load_or_create(&format!("{datadir}/nodekey")) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    println!(
+        "enode://{}@127.0.0.1:{port}",
+        hex::encode(&identity.pubkey)
+    );
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(node));
+    let engine_node = shared.clone();
+    let engine_addr = String::from(authrpc);
+    std::thread::spawn(move || {
+        if let Err(e) = engine::serve_engine(&engine_addr, engine_node, secret) {
+            eprintln!("{e}");
+        }
+    });
+    p2p::listen(
+        port,
+        p2p::Identity {
+            secret: identity.secret,
+            pubkey: identity.pubkey,
+        },
+        shared.clone(),
+    );
+    if !args.iter().any(|a| a == "--nodiscover") {
+        p2p::spawn_discovery(
+            port,
+            p2p::Identity {
+                secret: identity.secret,
+                pubkey: identity.pubkey,
+            },
+            spec,
+        );
+    }
+    match engine::serve_eth(http, shared) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn cmd_probe(args: &[String]) -> i32 {
+    let network = flag_value(args, "--network").unwrap_or("hoodi");
+    let spec = match chainspec::load_network(network) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let identity = match p2p::Identity::load_or_create("/tmp/rattle-probe-key") {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    if let (Some(peer), Some(pubkey)) = (flag_value(args, "--peer"), flag_value(args, "--pubkey")) {
+        let bytes = match hex::decode(pubkey) {
+            Ok(b) if b.len() == 64 => b,
+            _ => {
+                eprintln!("pubkey must be 64 bytes");
+                return 1;
+            }
+        };
+        let mut key = [0u8; 64];
+        key.copy_from_slice(&bytes);
+        let datadir = flag_value(args, "--datadir").unwrap_or("/tmp/rattle-probe");
+        let node = match node::Node::open(spec, datadir) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(node));
+        match p2p::dial(peer, key, &identity, shared) {
+            Ok(report) => {
+                println!("{report}");
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        }
+    } else {
+        let mut ok = 0;
+        for boot in &spec.bootnodes {
+            match p2p::discv4_ping("0.0.0.0:0", boot, &identity) {
+                Ok(msg) => {
+                    println!("bootnode {}.{}.{}.{} {msg}", boot.ip[0], boot.ip[1], boot.ip[2], boot.ip[3]);
+                    ok += 1;
+                }
+                Err(e) => println!(
+                    "bootnode {}.{}.{}.{} failed: {e}",
+                    boot.ip[0], boot.ip[1], boot.ip[2], boot.ip[3]
+                ),
+            }
+        }
+        println!("discv4 replies {ok}/{}", spec.bootnodes.len());
+        if ok == 0 { 1 } else { 0 }
+    }
 }
 
 fn cmd_keccak(args: &[String]) -> i32 {

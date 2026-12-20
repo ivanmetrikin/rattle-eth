@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 revm = { version = "43.0.3", default-features = false, features = ["std"] }
+revm-precompile = { version = "43.0.3", default-features = false, features = ["std"] }
 serde_json = "1"
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa"] }

@@ -2338,6 +2338,7 @@ dependencies = [
  "hex",
  "k256",
  "revm",
+ "revm-precompile",
  "serde_json",
 ]
 

@@ -1,0 +1,140 @@
+{
+  "blocks": 140,
+  "head": "0x79b74e2e840791808475f4628c6e138b17f948a77b63d96998f26c9ebca530e2",
+  "engine": {
+    "blocks": 140,
+    "gas": 611447841,
+    "wall_s": 2.8366901890040026,
+    "clients": {
+      "geth": {
+        "median_ms": 1.802132999728201,
+        "p95_ms": 14.983488844518426,
+        "total_ms": 546.5603659613407,
+        "mgas_s": 1118.7196860213771,
+        "peak_rss_mib": 155.67578125,
+        "db_mb": 1697.93359375,
+        "db_mb_after_restart": 9.30859375
+      },
+      "reth": {
+        "median_ms": 2.8598614990187343,
+        "p95_ms": 15.306321548996463,
+        "total_ms": 712.851583972224,
+        "mgas_s": 857.7491510825132,
+        "peak_rss_mib": 356.50390625,
+        "db_mb": 4.25390625,
+        "db_mb_after_restart": 4.3984375
+      },
+      "rattle-eth": {
+        "median_ms": 4.080619000887964,
+        "p95_ms": 53.15459345074485,
+        "total_ms": 1348.0295670597116,
+        "mgas_s": 453.58637224380385,
+        "peak_rss_mib": 67.9296875,
+        "db_mb": 3.8046875,
+        "db_mb_after_restart": 3.8046875
+      }
+    }
+  },
+  "rpc": {
+    "geth": {
+      "eth_blockNumber": {
+        "median_ms": 0.17965949882636778,
+        "p95_ms": 0.26518730155657927
+      },
+      "eth_getBlockByNumber": {
+        "median_ms": 0.24944400138338096,
+        "p95_ms": 0.34177369816461567
+      },
+      "eth_getBalance": {
+        "median_ms": 0.19196999710402451,
+        "p95_ms": 0.25058009669010056
+      },
+      "eth_call": {
+        "median_ms": 0.2672974987945054,
+        "p95_ms": 0.4383486510050712
+      }
+    },
+    "reth": {
+      "eth_blockNumber": {
+        "median_ms": 0.13380100062931888,
+        "p95_ms": 0.15132249827729538
+      },
+      "eth_getBlockByNumber": {
+        "median_ms": 0.16240449986071326,
+        "p95_ms": 0.20287485240260134
+      },
+      "eth_getBalance": {
+        "median_ms": 0.1777715006028302,
+        "p95_ms": 0.28332754700386426
+      },
+      "eth_call": {
+        "median_ms": 0.1672100006544497,
+        "p95_ms": 0.2105819494317984
+      }
+    },
+    "rattle-eth": {
+      "eth_blockNumber": {
+        "median_ms": 0.14882349933031946,
+        "p95_ms": 0.17837839550338686
+      },
+      "eth_getBlockByNumber": {
+        "median_ms": 0.2057885030808393,
+        "p95_ms": 0.25664569766377093
+      },
+      "eth_getBalance": {
+        "median_ms": 0.14551200365531258,
+        "p95_ms": 0.17474150008638384
+      },
+      "eth_call": {
+        "median_ms": 1.0478170006535947,
+        "p95_ms": 1.1766974494094027
+      }
+    }
+  },
+  "restart_ms": {
+    "geth": 255.03847599611618,
+    "reth": 102.27617200143868,
+    "rattle-eth": 51.17340199649334
+  },
+  "sync": {
+    "rattle-eth": {
+      "seconds": 0.9849074390003807,
+      "report": "status ok peer_head=0x79b74e2e840791808475f4628c6e138b17f948a77b63d96998f26c9ebca530e2 peer_number=140 tip_number=140 tip_headers=4 tip_bodies=4 tip_hash=0x79b74e2e840791808475f4628c6e138b17f948a77b63d96998f26c9ebca530e2 headers=143 bodies=143 imported=140",
+      "ok": true
+    },
+    "geth": {
+      "seconds": 1.0019479160037008,
+      "ok": true,
+      "head_after_peer": 0,
+      "note": "Geth 1.17.11 peered over RLPx. A post-merge head advances through the Engine API, and this sink stayed at its local head without a consensus client."
+    },
+    "reth": {
+      "seconds": null,
+      "ok": true,
+      "head_after_peer": 0,
+      "note": "Reth 2.12.1 was started with the Geth source as a trusted peer. A post-merge head advances through the Engine API, and this sink stayed at its local head without a consensus client."
+    }
+  },
+  "kzg": {
+    "rattle-eth": {
+      "median_ms": 2.307066,
+      "p95_ms": 2.3231954,
+      "ops_s": 433.4509719271143
+    },
+    "geth": {
+      "median_ms": 0.364592,
+      "p95_ms": 0.3650213,
+      "ops_s": 2742.791942774389
+    },
+    "revm": {
+      "median_ms": 1.065612,
+      "p95_ms": 1.0838461,
+      "ops_s": 938.4278705570132
+    }
+  },
+  "binary_bytes": {
+    "rattle-eth": 3291472,
+    "geth": 66710360,
+    "reth": 135808840
+  }
+}

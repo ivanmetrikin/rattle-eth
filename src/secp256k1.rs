@@ -1842,3 +1842,44 @@ pub fn half_n() -> U256 {
 pub fn recover_address(msg: &[u8; 32], v: u64, r: U256, s: U256) -> Option<[u8; 20]> {
     ecrecover(msg, recid_from_v(v), r, s)
 }
+
+/// Recover the uncompressed public key (64 bytes, no 0x04 prefix).
+pub fn recover_pubkey(msg: &[u8; 32], recid: u8, r: U256, s: U256) -> Option<[u8; 64]> {
+    let q = jac_to_affine(recover_jac(msg, recid, r, s)?)?;
+    Some(pubkey_bytes(q))
+}
+
+fn point_on_curve(p: Affine) -> bool {
+    let y2 = fe_sqr(p.y);
+    let x2 = fe_sqr(p.x);
+    let x3 = fe_mul(x2, p.x);
+    let seven = Fe {
+        l: [7, 0, 0, 0],
+    };
+    y2 == fe_add(x3, seven)
+}
+
+/// ECDH shared secret: x-coordinate of `secret * pubkey`.
+pub fn ecdh_x(secret: U256, pubkey: &[u8; 64]) -> Option<[u8; 32]> {
+    if secret.is_zero() || !secret_in_range(secret) {
+        return None;
+    }
+    let point = Affine {
+        x: fe_from_u256(U256::from_be_bytes(&pubkey[..32])),
+        y: fe_from_u256(U256::from_be_bytes(&pubkey[32..])),
+    };
+    if !point_on_curve(point) {
+        return None;
+    }
+    let mut acc = jac_inf();
+    let mut i = 256;
+    while i > 0 {
+        i -= 1;
+        acc = jac_double(acc);
+        if secret.bit(i) {
+            acc = jac_add_mixed(acc, point);
+        }
+    }
+    let aff = jac_to_affine(acc)?;
+    Some(fe_to_u256(aff.x).to_be_bytes())
+}

@@ -198,12 +198,92 @@ The execution client itself stays in the Rust dialect. The benchmark binary is t
 
 ## Gaps
 
-- Precompile `0x0a`, KZG point evaluation, fails the call.
-- `BLOCKHASH` returns a supplied ancestor hash inside the 256-block window, and zero when no ancestor hashes are supplied. There is no chain database.
-- There is no persistent database, p2p stack, or Engine API.
-- JSON-RPC is a small HTTP/1.1 subset.
+- Reorgs are rejected. Blob retrieval through `engine_getBlobs` returns null.
+- Sepolia execution from genesis stops at the first pre-merge block.
 - secp256k1 recovery is variable-time. The repeated-signature bench is 34,192 ops/s, ahead of Geth's 33,834 ops/s and short of 36,000 ops/s.
 - The EVM is an interpreter.
-- The rattle-eth O3 binary is 2,704,544 bytes. The revm harness binary is 2,610,984 bytes.
+- The Pass 3 rattle-eth O3 binary was 2,704,544 bytes. The node binary measured below is 3,291,472 bytes.
 
-Raw samples are in `bench/results/latest.json`. System measurements are in `bench/results/system.json`.
+## Full node and testnet
+
+Measured on 2026-12-20 on the same machine. The client is the O3 whole-program unproved build `build/rattle-eth`, 3,291,472 bytes, sha256 `a6db1d420933670fa79412ce3c83c32cc6cccf593b9b5a2965d1dc18bc3928fb`. The O3 compile took 2.717 s. Geth is 1.17.11-stable `8f1cb155`. Reth is 2.12.1 `749867fe`.
+
+The chain is real Hoodi blocks 1 through 140, fetched from `https://ethereum-hoodi-rpc.publicnode.com`. Those blocks contain 354 transactions and 611,447,841 gas. Genesis is the Hoodi genesis in `chains/hoodi.json`. Each client imported the same payloads with `engine_newPayloadV3` and `engine_forkchoiceUpdatedV3`. After every block, the three clients had the same block hash and the same state root, and that state root matched the public Hoodi block. The head hash is `0x79b74e2e840791808475f4628c6e138b17f948a77b63d96998f26c9ebca530e2`.
+
+Engine API latency is `newPayload` plus `forkchoiceUpdated` for one block, including execution, state-root verification, and the client’s persistent commit. Mgas/s is total gas divided by the sum of those per-block times. The harness imports the clients sequentially, so wall time covers all three.
+
+| Client | Median ms/block | p95 ms/block | Sum of block times ms | Mgas/s | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| Geth 1.17.11 | 1.802 | 14.983 | 546.6 | 1,118.72 | 155.7 |
+| Reth 2.12.1 | 2.860 | 15.306 | 712.9 | 857.75 | 356.5 |
+| rattle-eth | 4.081 | 53.155 | 1,348.0 | 453.59 | 67.9 |
+
+The combined wall time for the sequential import was 2.837 s. rattle-eth uses less memory than Geth and Reth on this chain, and it takes longer per block. The p95 is dominated by the blocks near 34 million gas.
+
+### KZG point evaluation
+
+One official valid vector, `verify_kzg_proof_case_correct_proof_05c1f3685f3393f0`, timed for 200 calls after one warmup. Seven samples. Geth uses `crypto/kzg4844` from go-ethereum v1.17.11. revm uses the revm 43.0.3 point-evaluation precompile.
+
+| Client | Median ms | p95 ms | ops/s |
+|---|---:|---:|---:|
+| Geth kzg4844 | 0.365 | 0.365 | 2,742.8 |
+| revm 43.0.3 | 1.066 | 1.084 | 938.4 |
+| rattle-eth | 2.307 | 2.323 | 433.5 |
+
+The 122 official vectors passed, 54 accepting and 68 rejecting. Cancun point-evaluation fixtures in the Prague execution-spec release also passed: 62 files, 2,969 cases.
+
+### RLPx sync
+
+rattle-eth dialed the local Geth node that already held the 140-block chain, downloaded headers and bodies over `eth/69`, executed every block, checked the state root, and committed the database. That sync took 0.985 s and finished at the same head hash.
+
+A fresh Geth 1.17.11 node and a fresh Reth 2.12.1 node both peered with that Geth source. Both stayed at genesis. On this post-merge chain those clients advance the head through the Engine API, and the harness did not run a consensus client for the sink nodes. The Engine API import above is the execution comparison for Geth and Reth.
+
+### JSON-RPC latency
+
+200 calls after one warmup, on the node that had imported the 140-block chain.
+
+| Method | rattle-eth median / p95 ms | Geth median / p95 ms | Reth median / p95 ms |
+|---|---:|---:|---:|
+| `eth_blockNumber` | 0.149 / 0.178 | 0.180 / 0.265 | 0.134 / 0.151 |
+| `eth_getBlockByNumber` | 0.206 / 0.257 | 0.249 / 0.342 | 0.162 / 0.203 |
+| `eth_getBalance` | 0.146 / 0.175 | 0.192 / 0.251 | 0.178 / 0.283 |
+| `eth_call` | 1.048 / 1.177 | 0.267 / 0.438 | 0.167 / 0.211 |
+
+### Footprint
+
+| Metric | rattle-eth | Geth 1.17.11 | Reth 2.12.1 |
+|---|---:|---:|---:|
+| Peak RSS during import, MiB | 67.9 | 155.7 | 356.5 |
+| Allocated datadir after the import process exited, MB | 3.805 | 1,697.934 | 4.254 |
+| Allocated datadir after one restart and shutdown, MB | 3.805 | 9.309 | 4.398 |
+| Cold restart to head, ms | 51.2 | 255.0 | 102.3 |
+| Binary bytes | 3,291,472 | 66,710,360 | 135,808,840 |
+| Compile time | 2.717 s O3 | official binary | official binary |
+
+Geth’s first shutdown left preallocated chaindata log files, which is why the first datadir measurement is 1,697.934 MB. After the restart cycle those files were 9.309 MB. Reth `mdbx.dat` has an apparent size of 4 GiB and an allocated size of about 2.5 MB. The table uses allocated bytes.
+
+### Live Hoodi and Sepolia
+
+Outbound UDP and TCP were open from this VM.
+
+- Hoodi discv4 ping: 3 of 3 bootnodes answered.
+- Sepolia discv4 ping: 5 of 7 bootnodes answered. `18.168.182.86` and `52.14.151.177` timed out.
+- Hoodi bootnode `134.209.138.84:30303` completed the RLPx handshake and `eth/69` status. The peer head was block 4,248,539, hash `0x2dd0d5970b78cccdaed5acf7c87adfe897f283efeb9399c8ba6860276b49c2c4`, matching the public Hoodi RPC. rattle-eth downloaded 4 tip headers and bodies, checked the parent chain, then imported blocks 1 through 315 from genesis. Block 315 hash `0x55e8649f6f89cf7e101aa6bca1290fa9d9aef479b9d2311aa5a593ba269e09b8` matched the public RPC. Import checks the state root, receipts root, bloom, and gas used.
+- Sepolia bootnode `138.197.51.181:30303` completed RLPx and status. The peer head was block 12,373,819, hash `0xd9d421c9eaf9f0dcb77b55ffc75ac66cc36f8e411da7c7d88f7a4327d3fcbfd6`, matching the public Sepolia RPC. Tip headers and bodies downloaded and the parent chain checked. Import from genesis stopped at block 1 with `difficulty or nonce`, because that block is still pre-merge.
+
+Local peering also succeeded: Geth 1.17.11 connected to a listening rattle-eth node and reported client `rattle-eth/0.2.0` with capability `eth/69`. A second rattle-eth node synced 8 Hoodi blocks from that listener.
+
+### Correctness recheck on the node binary
+
+- `rattle-eth test`: passed
+- Official RLP tests: 28 and 26 passed
+- Trie tests: 5, 7, and 3 passed
+- Cancun GeneralStateTests: 2,642 passed, 0 failed
+- Prague, Osaka, and Amsterdam state fixtures: 13,919, 14,664, and 16,907 passed
+- Prague, Osaka, and Amsterdam blockchain fixtures: 16,540, 17,463, and 26,417 passed
+- `bazel build //verified`: succeeded
+- Pass 3 harness on an idle machine: gas and state roots matched, and rattle-eth led Geth and revm on all 18 recorded workloads. `ecrecover` was 5.858 ms versus Geth 5.891 ms. An earlier idle run of the same harness had `ecrecover` at 5.908 ms versus Geth 5.905 ms, a 3 microsecond difference in the other direction.
+
+Raw node samples are in `bench/results/node-benchmarks.json`. The Hoodi payloads are cached in `bench/results/hoodi-payloads-140.json`.
+
+Pass 3 raw samples are in `bench/results/latest.json`. System measurements are in `bench/results/system.json`. The node run is in `bench/results/node-benchmarks.json`.
