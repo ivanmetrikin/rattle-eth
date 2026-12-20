@@ -57,12 +57,10 @@ impl U256 {
 
     pub fn to_be_bytes(self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        for i in 0..4 {
-            let v = self.limbs[3 - i];
-            for j in 0..8 {
-                out[i * 8 + j] = (v >> (56 - 8 * j)) as u8;
-            }
-        }
+        out[0..8].copy_from_slice(&self.limbs[3].to_be_bytes());
+        out[8..16].copy_from_slice(&self.limbs[2].to_be_bytes());
+        out[16..24].copy_from_slice(&self.limbs[1].to_be_bytes());
+        out[24..32].copy_from_slice(&self.limbs[0].to_be_bytes());
         out
     }
 

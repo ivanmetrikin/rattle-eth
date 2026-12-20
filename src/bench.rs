@@ -15,6 +15,8 @@ pub fn run(name: &str, iters: u64) {
         "ecrecover" => bench_ecrecover(iters),
         "block" => bench_block(iters),
         "block-large" => bench_block_path("bench/block-large.json", iters, "block-50-transfers"),
+        "block-amsterdam" => bench_block_amsterdam(iters),
+        "features" => bench_workloads_on("bench/features.json", iters, crate::fork::Fork::Amsterdam),
         "workloads" => bench_workloads("bench/workloads.json", iters),
         "primitives" => {
             bench_keccak(20_000);
@@ -125,6 +127,7 @@ fn bench_evm_add(iters: u64) {
                 origin: [0x22u8; 20],
                 gas_price: U256::ONE,
                 blob_hashes: Vec::new(),
+                authorizations: Vec::new(),
             },
         );
         interp.begin();
@@ -157,6 +160,7 @@ fn bench_evm_keccak(iters: u64) {
                 origin: [0x22u8; 20],
                 gas_price: U256::ONE,
                 blob_hashes: Vec::new(),
+                authorizations: Vec::new(),
             },
         );
         interp.begin();
@@ -185,6 +189,10 @@ fn bench_ecrecover(iters: u64) {
 }
 
 fn bench_workloads(path: &str, override_iters: u64) {
+    bench_workloads_on(path, override_iters, crate::fork::Fork::Cancun);
+}
+
+fn bench_workloads_on(path: &str, override_iters: u64, fork: crate::fork::Fork) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|_| String::from("{\"evm\":[]}"));
     let json = crate::json::parse(&text).expect("workloads json");
     let Some(items) = json.get("evm").and_then(|v| v.as_array()) else {
@@ -211,11 +219,18 @@ fn bench_workloads(path: &str, override_iters: u64) {
         if override_iters > 0 {
             iters = override_iters;
         }
-        bench_one_workload(name, item, &code, gas, iters);
+        bench_one_workload(name, item, &code, gas, iters, fork);
     }
 }
 
-fn bench_one_workload(name: &str, item: &crate::json::Json, code: &[u8], gas: u64, iters: u64) {
+fn bench_one_workload(
+    name: &str,
+    item: &crate::json::Json,
+    code: &[u8],
+    gas: u64,
+    iters: u64,
+    fork: crate::fork::Fork,
+) {
     let caller = [0x22u8; 20];
     let target = [0x44u8; 20];
     let start = Instant::now();
@@ -251,19 +266,47 @@ fn bench_one_workload(name: &str, item: &crate::json::Json, code: &[u8], gas: u6
             acc.nonce = 1;
         }
         let call_start = Instant::now();
+        let mut block = crate::tests_block();
+        block.fork = fork;
+        let data = item
+            .get("data")
+            .and_then(|v| v.as_str())
+            .map(|s| crate::hex::decode(s).unwrap_or_default())
+            .unwrap_or_default();
         let mut interp = crate::evm::Interpreter::new(
             &mut state,
-            crate::tests_block(),
+            block,
             crate::evm::TxEnv {
                 origin: caller,
                 gas_price: U256::ONE,
                 blob_hashes: Vec::new(),
+                authorizations: Vec::new(),
             },
         );
         interp.begin();
-        let result = interp.call_message(caller, Some(target), U256::ZERO, Vec::new(), gas, false, None);
+        let mut intrinsic = 0u64;
+        let mut floor = 0u64;
+        if fork.is_amsterdam() {
+            // Match the transaction gas the reference clients report: the
+            // Amsterdam call intrinsic plus the execution gas of the call,
+            // raised to the EIP-7976 calldata floor when that floor is higher.
+            let mut zeros = 0u64;
+            for &b in &data {
+                if b == 0 {
+                    zeros += 1;
+                }
+            }
+            let tokens = zeros + 4 * (data.len() as u64 - zeros);
+            intrinsic = 15_000 + tokens * 4;
+            floor = 15_000 + (data.len() as u64) * 64;
+        }
+        let result = interp.call_message(caller, Some(target), U256::ZERO, data, gas, false, None);
         nanos_exec += call_start.elapsed().as_nanos();
-        gas_total += result.gas_used;
+        let mut charged = result.gas_used + intrinsic;
+        if charged < floor {
+            charged = floor;
+        }
+        gas_total += charged;
     }
     let nanos = nanos_exec;
     let _ = start;
@@ -281,7 +324,23 @@ fn bench_block(blocks: u64) {
     bench_block_path("bench/block.json", blocks, "block-8-transfers");
 }
 
+fn bench_block_amsterdam(blocks: u64) {
+    if std::fs::read_to_string("bench/block-amsterdam.json").is_err() {
+        write_amsterdam_block_fixture("bench/block-amsterdam.json").expect("amsterdam block fixture");
+    }
+    bench_block_path_fork(
+        "bench/block-amsterdam.json",
+        blocks,
+        "block-8-amsterdam",
+        crate::fork::Fork::Amsterdam,
+    );
+}
+
 fn bench_block_path(path: &str, blocks: u64, label: &str) {
+    bench_block_path_fork(path, blocks, label, crate::fork::Fork::Cancun);
+}
+
+fn bench_block_path_fork(path: &str, blocks: u64, label: &str, fork: crate::fork::Fork) {
     if std::fs::read_to_string(path).is_err() {
         if path.ends_with("block-large.json") {
             write_large_block_fixture(path).expect("large block fixture");
@@ -299,17 +358,38 @@ fn bench_block_path(path: &str, blocks: u64, label: &str) {
             raws.push(crate::hex::decode(tx.as_str().unwrap_or("")).expect("tx"));
         }
     }
-    let header = header_from_fixture(header_j);
+    let mut header = header_from_fixture(header_j);
+    header.fork = fork;
+    if fork.is_amsterdam() {
+        header.blob_max = 21;
+        header.blob_target = 14;
+        header.blob_fraction = 11_684_671;
+        header.requests_hash = Some([0u8; 32]);
+        header.block_access_list_hash = Some([0u8; 32]);
+        header.slot_number = Some(0);
+    }
     let mut nanos = 0u128;
     let mut last = [0u8; 32];
     let mut gas_total = 0u64;
+    let mut block_gas_total = 0u64;
     for _ in 0..blocks {
         let mut state = load_pre_fixture(pre);
+        if fork.is_amsterdam() {
+            load_amsterdam_system(&mut state);
+        }
         let start = Instant::now();
         let result = crate::stf::execute_block(&mut state, &header, &raws, [0u8; 32]).expect("block");
         nanos += start.elapsed().as_nanos();
         last = result.state_root;
-        gas_total += result.gas_used;
+        // Receipt gas is the quantity Geth and revm report for the same block.
+        // Amsterdam header gas is max(execution, state) and is printed separately.
+        let receipt_gas = result
+            .receipts
+            .last()
+            .map(|receipt| receipt.cumulative_gas_used)
+            .unwrap_or(result.gas_used);
+        gas_total += receipt_gas;
+        block_gas_total += result.gas_used;
     }
     let secs = nanos as f64 / 1e9;
     let mgas = (gas_total as f64) / secs / 1e6;
@@ -318,7 +398,7 @@ fn bench_block_path(path: &str, blocks: u64, label: &str) {
         blocks,
         nanos,
         &format!(
-            "Mgas_s={mgas:.3} gas={gas_total} root={}",
+            "Mgas_s={mgas:.3} gas={gas_total} block_gas={block_gas_total} root={}",
             crate::hex::encode(&last)
         ),
     );
@@ -355,7 +435,17 @@ pub fn write_large_block_fixture(path: &str) -> Result<(), String> {
     std::fs::write(path, body).map_err(|e| format!("{e}"))
 }
 
+pub fn write_amsterdam_block_fixture(path: &str) -> Result<(), String> {
+    // A transfer to a new account pays NEW_ACCOUNT state gas, so the Cancun
+    // 21,000 gas limit cannot fund the Amsterdam transfer.
+    write_transfer_fixture(path, 250_000)
+}
+
 pub fn write_block_fixture(path: &str) -> Result<(), String> {
+    write_transfer_fixture(path, 21_000)
+}
+
+fn write_transfer_fixture(path: &str, gas_limit: u64) -> Result<(), String> {
     let secret = U256::from_u64(0x1111_2222_3333_4444);
     let hash = keccak256(b"sender");
     let (recid, r, s) = crate::secp256k1::sign(&hash, secret);
@@ -365,7 +455,7 @@ pub fn write_block_fixture(path: &str) -> Result<(), String> {
         let raw = crate::sign_legacy(
             nonce,
             U256::from_u64(2),
-            21_000,
+            gas_limit,
             Some([0x66u8; 20]),
             U256::from_u64(1),
             &[],
@@ -411,7 +501,31 @@ fn header_from_fixture(env: &crate::json::Json) -> crate::block::Header {
         blob_gas_used: None,
         excess_blob_gas: None,
         parent_beacon_block_root: None,
+        requests_hash: None,
+        block_access_list_hash: None,
+        slot_number: None,
         block_hashes: Vec::new(),
+        fork: crate::fork::Fork::Cancun,
+        chain_id: 1,
+        blob_max: 6,
+        blob_target: 3,
+        blob_fraction: 3_338_477,
+    }
+}
+
+fn load_amsterdam_system(state: &mut crate::state::State) {
+    let text = std::fs::read_to_string("bench/amsterdam-system.json").expect("amsterdam system contracts");
+    let json = crate::json::parse(&text).expect("amsterdam system json");
+    let Some(fields) = json.as_object() else {
+        return;
+    };
+    for (addr_s, acc) in fields {
+        let addr = crate::hex::decode_fixed::<20>(addr_s).expect("system addr");
+        let account = state.get_mut_or_create(addr);
+        account.nonce = 1;
+        if let Some(code) = acc.get("code").and_then(|v| v.as_str()) {
+            account.code = crate::hex::decode(code).unwrap_or_default();
+        }
     }
 }
 

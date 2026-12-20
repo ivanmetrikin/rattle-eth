@@ -1,10 +1,11 @@
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
-use k256::elliptic_curve::sec1::ToEncodedPoint;
-use revm::primitives::{address, keccak256, AccountInfo, Bytecode, Bytes, SpecId, TxKind, B256, U256};
-use revm::{
-    db::{CacheDB, EmptyDB},
-    Evm,
-};
+use revm::bytecode::Bytecode;
+use revm::context::{BlockEnv, CfgEnv, TxEnv};
+use revm::database::{CacheDB, EmptyDB};
+use revm::primitives::{address, keccak256, Bytes, TxKind, B256, U256};
+use revm::primitives::hardfork::SpecId;
+use revm::state::AccountInfo;
+use revm::{Context, ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext};
 use std::time::Instant;
 
 fn main() {
@@ -12,10 +13,17 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("noop") {
         return;
     }
-    if args.get(1).map(|s| s.as_str()) == Some("block") {
+    if args.get(1).map(|s| s.as_str()) == Some("block")
+        || args.get(1).map(|s| s.as_str()) == Some("block-amsterdam")
+    {
+        let amsterdam = args.get(1).map(|s| s.as_str()) == Some("block-amsterdam");
         let path = args.get(2).map(|s| s.as_str()).unwrap_or("bench/block.json");
         let iters = args.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(20);
-        bench_block(path, iters);
+        bench_block(path, iters, amsterdam);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("features") {
+        bench_features("bench/features.json");
         return;
     }
     let path = args.get(1).map(|s| s.as_str()).unwrap_or("bench/workloads.json");
@@ -32,7 +40,19 @@ fn main() {
         if override_iters > 0 {
             iters = override_iters;
         }
-        bench_evm(name, item, code, gas, iters);
+        bench_evm(name, item, code, gas, iters, SpecId::CANCUN);
+    }
+}
+
+fn bench_features(path: &str) {
+    let text = std::fs::read_to_string(path).expect("features");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("json");
+    for item in json["evm"].as_array().unwrap() {
+        let name = item["name"].as_str().unwrap();
+        let code = hex::decode(item["code"].as_str().unwrap()).unwrap();
+        let gas = item["gas"].as_u64().unwrap();
+        let iters = item["iters"].as_u64().unwrap();
+        bench_evm(name, item, code, gas, iters, SpecId::AMSTERDAM);
     }
 }
 
@@ -72,7 +92,14 @@ fn bench_ecrecover() {
     println!("ecrecover iters={iters} total_ns={ns} ops_s={ops:.2} acc={acc}");
 }
 
-fn bench_evm(name: &str, item: &serde_json::Value, code: Vec<u8>, gas: u64, iters: u64) {
+fn bench_evm(
+    name: &str,
+    item: &serde_json::Value,
+    code: Vec<u8>,
+    gas: u64,
+    iters: u64,
+    spec: SpecId,
+) {
     let caller = address!("2222222222222222222222222222222222222222");
     let target = address!("4444444444444444444444444444444444444444");
     let callee = address!("5555555555555555555555555555555555555555");
@@ -91,24 +118,35 @@ fn bench_evm(name: &str, item: &serde_json::Value, code: Vec<u8>, gas: u64, iter
     for _ in 0..iters {
         let mut db = base.clone();
         let start = Instant::now();
-        let mut evm = Evm::builder()
+        let mut block = BlockEnv::default();
+        block.basefee = 1;
+        block.gas_limit = 30_000_000;
+        let mut evm = Context::mainnet()
             .with_db(&mut db)
-            .with_spec_id(SpecId::CANCUN)
-            .modify_tx_env(|tx| {
-                tx.caller = caller;
-                tx.transact_to = TxKind::Call(target);
-                tx.gas_limit = gas;
-                tx.gas_price = U256::from(1);
-            })
-            .modify_block_env(|block| {
-                block.basefee = U256::from(1);
-                block.gas_limit = U256::from(30_000_000u64);
-            })
-            .build();
-        let result = evm.transact().expect("transact");
+            .with_cfg(CfgEnv::new().with_spec_and_mainnet_gas_params(spec))
+            .with_block(block)
+            .build_mainnet();
+        let data = item
+            .get("data")
+            .and_then(|v| v.as_str())
+            .map(|s| hex::decode(s).unwrap())
+            .unwrap_or_default();
+        let tx = TxEnv::builder()
+            .caller(caller)
+            .kind(TxKind::Call(target))
+            .gas_limit(gas)
+            .gas_price(1)
+            .data(Bytes::from(data))
+            .build()
+            .expect("tx");
+        let result = evm.transact(tx).expect("transact");
         nanos += start.elapsed().as_nanos();
-        let used = result.result.gas_used();
-        gas_total += used.saturating_sub(21_000);
+        let used = result.result.tx_gas_used();
+        if spec == SpecId::AMSTERDAM {
+            gas_total += used;
+        } else {
+            gas_total += used.saturating_sub(21_000);
+        }
     }
     let secs = nanos as f64 / 1e9;
     let mgas = (gas_total as f64) / secs / 1e6;
@@ -122,7 +160,10 @@ fn deploy(db: &mut CacheDB<EmptyDB>, addr: revm::primitives::Address, code: Vec<
         .and_then(|v| v.as_str())
         .and_then(|s| U256::from_str_radix(s.trim_start_matches("0x"), 16).ok())
         .unwrap_or(U256::from(1_000_000_000_000u64));
-    let info = AccountInfo::new(balance, 1, bytecode.hash_slow(), bytecode);
+    let mut info = AccountInfo::from_balance(balance);
+    info.nonce = 1;
+    info.code_hash = bytecode.hash_slow();
+    info.code = Some(bytecode);
     db.insert_account_info(addr, info);
     if let Some(storage) = item.get("storage").and_then(|v| v.as_object()) {
         for (slot, val) in storage {
@@ -133,7 +174,7 @@ fn deploy(db: &mut CacheDB<EmptyDB>, addr: revm::primitives::Address, code: Vec<
     }
 }
 
-fn bench_block(path: &str, iters: u64) {
+fn bench_block(path: &str, iters: u64, amsterdam: bool) {
     let text = std::fs::read_to_string(path).expect("block");
     let json: serde_json::Value = serde_json::from_str(&text).expect("json");
     let mut base = CacheDB::new(EmptyDB::default());
@@ -159,38 +200,59 @@ fn bench_block(path: &str, iters: u64) {
             let tx = decode_legacy(raw);
             let sighash = keccak256(&tx.unsigned);
             let sender = recover_address(&sighash.0, tx.v, &tx.r, &tx.s).expect("recover");
-            let mut evm = Evm::builder()
+            let mut block = BlockEnv::default();
+            block.basefee = 1;
+            block.gas_limit = 30_000_000;
+            block.beneficiary = address!("0xcececececececececececececececececececece");
+            block.number = U256::from(1);
+            block.timestamp = U256::from(1);
+            let mut evm = Context::mainnet()
                 .with_db(&mut db)
-                .with_spec_id(SpecId::CANCUN)
-                .modify_tx_env(|env| {
-                    env.caller = sender.into();
-                    env.transact_to = TxKind::Call(tx.to.into());
-                    env.gas_limit = tx.gas_limit;
-                    env.gas_price = tx.gas_price;
-                    env.value = tx.value;
-                    env.nonce = Some(tx.nonce);
-                    env.data = Bytes::from(tx.data.clone());
-                })
-                .modify_block_env(|block| {
-                    block.basefee = U256::from(1);
-                    block.gas_limit = U256::from(30_000_000u64);
-                    block.coinbase = address!("cececececececececececececececececececece");
-                    block.number = U256::from(1);
-                    block.timestamp = U256::from(1);
-                })
-                .build();
-            let result = evm.transact_commit().expect("commit");
-            used += result.gas_used();
+                .with_cfg(
+                    CfgEnv::new()
+                        .with_spec_and_mainnet_gas_params(if amsterdam {
+                            SpecId::AMSTERDAM
+                        } else {
+                            SpecId::CANCUN
+                        })
+                        .disable_tx_chain_id_check(),
+                )
+                .with_block(block)
+                .build_mainnet();
+            let tx_env = TxEnv::builder()
+                .caller(sender.into())
+                .kind(TxKind::Call(tx.to.into()))
+                .gas_limit(tx.gas_limit)
+                .gas_price(tx.gas_price.as_limbs()[0] as u128)
+                .value(tx.value)
+                .nonce(tx.nonce)
+                .data(Bytes::from(tx.data.clone()))
+                .build()
+                .expect("tx");
+            let result = evm.transact_commit(tx_env).expect("commit");
+            used += result.tx_gas_used();
         }
         nanos += start.elapsed().as_nanos();
         gas_total += used;
         let sender = hex_addr(json["sender"].as_str().unwrap());
-        sender_nonce = db.accounts.get(&sender).map(|a| a.info.nonce).unwrap_or(0);
+        sender_nonce = db
+            .cache
+            .accounts
+            .get(&sender)
+            .map(|a| a.info.nonce)
+            .unwrap_or(0);
     }
     let secs = nanos as f64 / 1e9;
     let mgas = (gas_total as f64) / secs / 1e6;
     println!(
-        "block-8-transfers iters={iters} total_ns={nanos} Mgas_s={mgas:.3} gas={gas_total} sender_nonce={sender_nonce}"
+        "{} iters={iters} total_ns={nanos} Mgas_s={mgas:.3} gas={gas_total} sender_nonce={sender_nonce}",
+        if amsterdam {
+            "block-8-amsterdam"
+        } else if raws.len() == 50 {
+            "block-50-transfers"
+        } else {
+            "block-8-transfers"
+        }
     );
 }
 

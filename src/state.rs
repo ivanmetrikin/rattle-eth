@@ -60,16 +60,25 @@ impl Account {
 #[derive(Clone)]
 pub struct State {
     pub accounts: HashMap<[u8; 20], Account>,
+    cache_valid: std::cell::Cell<bool>,
+    cache_addr: std::cell::Cell<[u8; 20]>,
+    cache_slot: std::cell::Cell<[u8; 32]>,
+    cache_value: std::cell::Cell<U256>,
 }
 
 impl State {
     pub fn new() -> State {
         State {
             accounts: HashMap::new(),
+            cache_valid: std::cell::Cell::new(false),
+            cache_addr: std::cell::Cell::new([0u8; 20]),
+            cache_slot: std::cell::Cell::new([0u8; 32]),
+            cache_value: std::cell::Cell::new(U256::ZERO),
         }
     }
 
     pub fn get(&self, addr: &[u8; 20]) -> Option<&Account> {
+        crate::bal::note_account(*addr);
         self.accounts.get(addr)
     }
 
@@ -77,7 +86,33 @@ impl State {
         self.accounts.entry(addr).or_insert_with(Account::new)
     }
 
+    pub fn set_balance(&mut self, addr: [u8; 20], balance: U256) {
+        self.get_mut_or_create(addr).balance = balance;
+    }
+
+    pub fn set_nonce(&mut self, addr: [u8; 20], nonce: u64) {
+        self.get_mut_or_create(addr).nonce = nonce;
+    }
+
+    pub fn set_code(&mut self, addr: [u8; 20], code: Vec<u8>) {
+        self.get_mut_or_create(addr).code = code;
+    }
+
+    pub fn code_len(&self, addr: &[u8; 20]) -> usize {
+        crate::bal::note_account(*addr);
+        self.accounts.get(addr).map(|a| a.code.len()).unwrap_or(0)
+    }
+
+    pub fn delegation(&self, addr: &[u8; 20]) -> Option<[u8; 20]> {
+        crate::bal::note_account(*addr);
+        match self.accounts.get(addr) {
+            Some(a) => crate::fork::delegation_target(&a.code),
+            None => None,
+        }
+    }
+
     pub fn exists(&self, addr: &[u8; 20]) -> bool {
+        crate::bal::note_account(*addr);
         match self.accounts.get(addr) {
             Some(a) => !a.is_empty() || !a.storage.is_empty(),
             None => false,
@@ -85,6 +120,7 @@ impl State {
     }
 
     pub fn balance(&self, addr: &[u8; 20]) -> U256 {
+        crate::bal::note_account(*addr);
         self.accounts
             .get(addr)
             .map(|a| a.balance)
@@ -92,17 +128,48 @@ impl State {
     }
 
     pub fn nonce(&self, addr: &[u8; 20]) -> u64 {
+        crate::bal::note_account(*addr);
         self.accounts.get(addr).map(|a| a.nonce).unwrap_or(0)
     }
 
     pub fn code(&self, addr: &[u8; 20]) -> Vec<u8> {
+        crate::bal::note_account(*addr);
         self.accounts
             .get(addr)
             .map(|a| a.code.clone())
             .unwrap_or_else(Vec::new)
     }
 
+    pub fn code_is_empty(&self, addr: &[u8; 20]) -> bool {
+        match self.accounts.get(addr) {
+            Some(a) => a.code.is_empty(),
+            None => true,
+        }
+    }
+
     pub fn storage(&self, addr: &[u8; 20], slot: &[u8; 32]) -> U256 {
+        crate::bal::note_storage(*addr, *slot);
+        if self.cache_valid.get() && self.cache_addr.get() == *addr && self.cache_slot.get() == *slot {
+            return self.cache_value.get();
+        }
+        let value = self
+            .accounts
+            .get(addr)
+            .and_then(|a| a.storage.get(slot).copied())
+            .unwrap_or(U256::ZERO);
+        self.cache_valid.set(true);
+        self.cache_addr.set(*addr);
+        self.cache_slot.set(*slot);
+        self.cache_value.set(value);
+        value
+    }
+
+    pub fn storage_for_sstore(&self, addr: &[u8; 20], slot: &[u8; 32]) -> U256 {
+        if self.cache_valid.get() && self.cache_addr.get() == *addr && self.cache_slot.get() == *slot {
+            crate::bal::note_storage(*addr, *slot);
+            return self.cache_value.get();
+        }
+        crate::bal::note_storage(*addr, *slot);
         self.accounts
             .get(addr)
             .and_then(|a| a.storage.get(slot).copied())
@@ -116,6 +183,10 @@ impl State {
         } else {
             acc.storage.insert(slot, value);
         }
+        self.cache_valid.set(true);
+        self.cache_addr.set(addr);
+        self.cache_slot.set(slot);
+        self.cache_value.set(value);
     }
 
     pub fn transfer(&mut self, from: [u8; 20], to: [u8; 20], value: U256) -> Result<(), String> {

@@ -1,18 +1,23 @@
+mod bal;
 mod bench;
 mod blake2f;
+mod bls12;
 mod bn256;
 mod block;
 mod bloom;
 mod evm;
+mod fork;
 mod hex;
 mod json;
 mod keccak;
 mod mpt;
+mod p256;
 mod precompile;
 mod ripemd160;
 mod rlp;
 mod rpc;
 mod secp256k1;
+mod secp_g_tables;
 mod sha256;
 mod state;
 mod stf;
@@ -34,6 +39,8 @@ pub fn tests_block() -> evm::BlockEnv {
         blob_base_fee: U256::ONE,
         blob_hashes: Vec::new(),
         block_hashes: Vec::new(),
+        fork: crate::fork::Fork::Cancun,
+        slot_number: 0,
     }
 }
 
@@ -61,6 +68,7 @@ fn main() {
         "evm" => cmd_evm(&args),
         "statetest" => cmd_statetest(&args),
         "block" => cmd_block(&args),
+        "blocktest" => cmd_blocktest(&args),
         "bench-sig" => {
             let secret = U256::from_u64(0x1234_5678_9abc_def0);
             let msg = keccak::keccak256(b"rattle-eth-bench");
@@ -107,7 +115,7 @@ fn main() {
             let name = if args.len() > 2 { args[2].as_str() } else { "all" };
             let iters = if args.len() > 3 {
                 args[3].parse::<u64>().unwrap_or(1000)
-            } else if name == "workloads" {
+            } else if name == "workloads" || name == "features" {
                 0
             } else {
                 1000
@@ -150,6 +158,7 @@ fn print_usage() {
     println!("  rattle-eth evm <code-hex> [calldata-hex]");
     println!("  rattle-eth statetest <file.json>");
     println!("  rattle-eth block <file.json>");
+    println!("  rattle-eth blocktest <file.json>");
     println!("  rattle-eth block-fixture [file.json]");
     println!("  rattle-eth large-block-fixture [file.json]");
     println!("  rattle-eth rlptest <file.json>");
@@ -273,6 +282,7 @@ fn cmd_evm(args: &[String]) -> i32 {
             origin: [0x22u8; 20],
             gas_price: U256::ONE,
             blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
         },
     );
     interp.begin();
@@ -564,6 +574,324 @@ fn cmd_block(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_blocktest(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("need blockchain test json path");
+        return 1;
+    }
+    let text = match std::fs::read_to_string(&args[2]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let j = match json::parse(&text) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let Some(obj) = j.as_object() else {
+        eprintln!("blocktest expects an object");
+        return 1;
+    };
+    let mut failed = 0;
+    for (name, case) in obj {
+        match run_blockchain_case(case) {
+            Ok(()) => println!("ok {name}"),
+            Err(e) => {
+                println!("FAIL {name}: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn run_blockchain_case(case: &json::Json) -> Result<(), String> {
+    let network = case
+        .get("network")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| String::from("missing network"))?;
+    let fork = fork::Fork::from_name(network).ok_or_else(|| format!("unsupported network {network}"))?;
+    let chain_id = case
+        .get("config")
+        .and_then(|c| c.get("chainid"))
+        .and_then(|v| v.as_str())
+        .map(parse_u64)
+        .transpose()?
+        .unwrap_or(1);
+    let (blob_target, blob_max, blob_fraction) = blob_schedule(case, network, fork);
+    let pre = case.get("pre").ok_or_else(|| String::from("missing pre"))?;
+    let mut state = load_pre(pre)?;
+    let genesis = case
+        .get("genesisBlockHeader")
+        .ok_or_else(|| String::from("missing genesis"))?;
+    let mut parent_hash = parse_b32(
+        genesis
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| String::from("missing genesis hash"))?,
+    )?;
+    let mut parent_number = parse_u64(genesis.get("number").and_then(|v| v.as_str()).unwrap_or("0x0"))?;
+    let mut parent = ParentHead {
+        hash: parent_hash,
+        number: parent_number,
+        timestamp: parse_u64(genesis.get("timestamp").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+        gas_limit: parse_u64(genesis.get("gasLimit").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+        gas_used: parse_u64(genesis.get("gasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+        base_fee: parse_u256(genesis.get("baseFeePerGas").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+        excess_blob_gas: parse_u64(genesis.get("excessBlobGas").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+        blob_gas_used: parse_u64(genesis.get("blobGasUsed").and_then(|v| v.as_str()).unwrap_or("0x0"))?,
+    };
+    let mut hashes = vec![(parent_number, parent_hash)];
+    let blocks = case
+        .get("blocks")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| String::from("missing blocks"))?;
+    for (i, block) in blocks.iter().enumerate() {
+        let expect = block.get("expectException").and_then(|v| v.as_str());
+        let raw_hex = block.get("rlp").and_then(|v| v.as_str());
+        let Some(raw_hex) = raw_hex else {
+            if expect.is_some() {
+                continue;
+            }
+            return Err(format!("block {i} missing rlp"));
+        };
+        let raw = hex::decode(raw_hex)?;
+        if fork.at_least_osaka() && raw.len() > 8_388_608 {
+            if expect.is_some() {
+                continue;
+            }
+            return Err(format!("block {i} rlp size exceeds limit"));
+        }
+        let decoded = block::decode_block_full(&raw);
+        if expect.is_some() {
+            let Ok((mut header, txs, withdrawals)) = decoded else {
+                continue;
+            };
+            header.fork = fork;
+            header.chain_id = chain_id;
+            header.blob_target = blob_target;
+            header.blob_max = blob_max;
+            header.blob_fraction = blob_fraction;
+            header.block_hashes = hashes.clone();
+            if validate_header(&header, &parent, fork).is_err() {
+                continue;
+            }
+            let mut trial = state.clone();
+            match stf::execute_block_with(&mut trial, &header, &txs, parent_hash, &withdrawals) {
+                Err(_) => continue,
+                Ok(result) => {
+                    if block_matches(&header, &result, &withdrawals) {
+                        return Err(format!("block {i} accepted but expected {expect:?}"));
+                    }
+                    continue;
+                }
+            }
+        }
+        let (mut header, txs, withdrawals) = decoded?;
+        header.fork = fork;
+        header.chain_id = chain_id;
+        header.blob_target = blob_target;
+        header.blob_max = blob_max;
+        header.blob_fraction = blob_fraction;
+        header.block_hashes = hashes.clone();
+        validate_header(&header, &parent, fork)?;
+        if header.parent_hash != parent_hash {
+            return Err(format!("block {i} parent hash mismatch"));
+        }
+        let result = stf::execute_block_with(&mut state, &header, &txs, parent_hash, &withdrawals)?;
+        if !block_matches(&header, &result, &withdrawals) {
+            return Err(format!(
+                "block {i} header mismatch state {}/{} gas {}/{} bal {}/{} receipts {}/{} txs {}/{} bloom_eq {} requests {}/{} blob {}/{}",
+                hex::encode(&result.state_root),
+                hex::encode(&header.state_root),
+                result.gas_used,
+                header.gas_used,
+                hex::encode(&result.block_access_list_hash),
+                hex::encode(&header.block_access_list_hash.unwrap_or([0u8; 32])),
+                hex::encode(&result.receipts_root),
+                hex::encode(&header.receipts_root),
+                hex::encode(&result.transactions_root),
+                hex::encode(&header.transactions_root),
+                header.logs_bloom == result.logs_bloom,
+                hex::encode(&result.requests_hash),
+                hex::encode(&header.requests_hash.unwrap_or([0u8; 32])),
+                result.blob_gas_used,
+                header.blob_gas_used.unwrap_or(0)
+            ));
+        }
+        parent_hash = header.hash();
+        parent_number = header.number;
+        parent = ParentHead {
+            hash: parent_hash,
+            number: header.number,
+            timestamp: header.timestamp,
+            gas_limit: header.gas_limit,
+            gas_used: header.gas_used,
+            base_fee: header.base_fee.unwrap_or(U256::ZERO),
+            excess_blob_gas: header.excess_blob_gas.unwrap_or(0),
+            blob_gas_used: header.blob_gas_used.unwrap_or(0),
+        };
+        hashes.push((parent_number, parent_hash));
+    }
+    if let Some(expect) = case.get("lastblockhash").and_then(|v| v.as_str()) {
+        let got = hex::encode_prefixed(&parent_hash);
+        if got != expect && hex::encode(&parent_hash) != strip0x(expect) {
+            return Err(format!("lastblockhash got {got} expected {expect}"));
+        }
+    }
+    if let Some(post) = case.get("postState") {
+        let expect = load_pre(post)?;
+        if state.state_root() != expect.state_root() {
+            return Err(String::from("post state root mismatch"));
+        }
+    }
+    Ok(())
+}
+
+struct ParentHead {
+    hash: [u8; 32],
+    number: u64,
+    timestamp: u64,
+    gas_limit: u64,
+    gas_used: u64,
+    base_fee: U256,
+    excess_blob_gas: u64,
+    blob_gas_used: u64,
+}
+
+fn validate_header(header: &block::Header, parent: &ParentHead, fork: fork::Fork) -> Result<(), String> {
+    if header.parent_hash != parent.hash {
+        return Err(String::from("parent hash"));
+    }
+    if header.number != parent.number + 1 {
+        return Err(String::from("block number"));
+    }
+    if header.timestamp <= parent.timestamp {
+        return Err(String::from("timestamp"));
+    }
+    if header.gas_used > header.gas_limit {
+        return Err(String::from("gas used"));
+    }
+    let delta = parent.gas_limit / 1024;
+    if header.gas_limit >= parent.gas_limit + delta || header.gas_limit <= parent.gas_limit - delta {
+        return Err(String::from("gas limit"));
+    }
+    if header.gas_limit < 5000 {
+        return Err(String::from("gas limit minimum"));
+    }
+    if header.extra_data.len() > 32 {
+        return Err(String::from("extra data"));
+    }
+    if !header.difficulty.is_zero() || header.nonce != [0u8; 8] {
+        return Err(String::from("difficulty or nonce"));
+    }
+    let expected_base = block::calc_base_fee(parent.gas_limit, parent.gas_used, parent.base_fee);
+    if header.base_fee != Some(expected_base) {
+        return Err(String::from("base fee"));
+    }
+    let expected_excess = calc_excess_blob_gas(parent, header, fork);
+    if header.excess_blob_gas != Some(expected_excess) {
+        return Err(String::from("excess blob gas"));
+    }
+    if let Some(blob_gas) = header.blob_gas_used {
+        if blob_gas > header.blob_max.saturating_mul(131_072) {
+            return Err(String::from("blob gas"));
+        }
+    }
+    Ok(())
+}
+
+fn calc_excess_blob_gas(parent: &ParentHead, header: &block::Header, fork: fork::Fork) -> u64 {
+    let target_gas = header.blob_target.saturating_mul(131_072);
+    let parent_blob_gas = parent.excess_blob_gas.saturating_add(parent.blob_gas_used);
+    if parent_blob_gas < target_gas {
+        return 0;
+    }
+    if fork.at_least_osaka() {
+        let blob_price = stf::blob_base_fee_for(parent.excess_blob_gas, header.blob_fraction);
+        let target_price = blob_price.wrapping_mul(U256::from_u64(131_072));
+        let reserve = parent.base_fee.wrapping_mul(U256::from_u64(8192));
+        if reserve.gt(target_price) {
+            let delta = header.blob_max.saturating_sub(header.blob_target);
+            return parent
+                .excess_blob_gas
+                .saturating_add(parent.blob_gas_used.saturating_mul(delta) / header.blob_max.max(1));
+        }
+    }
+    parent_blob_gas - target_gas
+}
+
+fn block_matches(
+    header: &block::Header,
+    result: &stf::BlockResult,
+    withdrawals: &[stf::Withdrawal],
+) -> bool {
+    if header.state_root != result.state_root
+        || header.transactions_root != result.transactions_root
+        || header.receipts_root != result.receipts_root
+        || header.logs_bloom != result.logs_bloom
+        || header.gas_used != result.gas_used
+    {
+        return false;
+    }
+    if let Some(blob) = header.blob_gas_used {
+        if blob != result.blob_gas_used {
+            return false;
+        }
+    }
+    if let Some(hash) = header.requests_hash {
+        if hash != result.requests_hash {
+            return false;
+        }
+    }
+    if let Some(hash) = header.block_access_list_hash {
+        if hash != result.block_access_list_hash {
+            return false;
+        }
+    }
+    if let Some(root) = header.withdrawals_root {
+        if root != block::withdrawals_root(withdrawals) {
+            return false;
+        }
+    }
+    true
+}
+
+fn blob_schedule(case: &json::Json, network: &str, fork: fork::Fork) -> (u64, u64, u64) {
+    if let Some(sched) = case
+        .get("config")
+        .and_then(|c| c.get("blobSchedule"))
+        .and_then(|s| s.get(network))
+    {
+        let target = sched
+            .get("target")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_u64(s).ok())
+            .unwrap_or(fork.blob_target());
+        let max = sched
+            .get("max")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_u64(s).ok())
+            .unwrap_or(fork.blob_max());
+        let fraction = sched
+            .get("baseFeeUpdateFraction")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_u64(s).ok())
+            .unwrap_or(fork.blob_fraction());
+        return (target, max, fraction);
+    }
+    (fork.blob_target(), fork.blob_max(), fork.blob_fraction())
+}
+
 fn run_block_json(j: &json::Json) -> Result<(), String> {
     let pre = j.get("pre").ok_or_else(|| String::from("missing pre"))?;
     let header_j = j.get("header").or_else(|| j.get("env")).ok_or_else(|| String::from("missing header"))?;
@@ -647,7 +975,7 @@ fn run_state_test(j: &json::Json) -> i32 {
     };
     let mut failed = 0;
     for (name, test) in obj {
-        match run_one_state_test(test) {
+        match run_one_state_test(name, test) {
             Ok(root) => println!("ok {name} state_root=0x{}", hex::encode(&root)),
             Err(e) => {
                 println!("FAIL {name}: {e}");
@@ -662,30 +990,69 @@ fn run_state_test(j: &json::Json) -> i32 {
     }
 }
 
-fn run_one_state_test(test: &json::Json) -> Result<[u8; 32], String> {
+fn run_one_state_test(name: &str, test: &json::Json) -> Result<[u8; 32], String> {
     let pre = test.get("pre").ok_or_else(|| String::from("missing pre"))?;
     let env = test.get("env").ok_or_else(|| String::from("missing env"))?;
-    let header = header_from_env(env)?;
+    let mut header = header_from_env(env)?;
     let txj = test
         .get("transaction")
         .ok_or_else(|| String::from("missing transaction"))?;
     let posts = test.get("post");
-    let fork = posts.and_then(|p| {
-        p.get("Cancun")
-            .or_else(|| p.get("Prague"))
-            .or_else(|| p.get("Shanghai"))
-            .or_else(|| p.get("Merge"))
-    });
-    let entries: Vec<&json::Json> = match fork.and_then(|f| f.as_array()) {
-        Some(items) => items.iter().collect(),
-        None => Vec::new(),
-    };
-    if entries.is_empty() {
+    let fork_names: Vec<&str> = ["Cancun", "Prague", "Osaka", "Amsterdam", "Shanghai", "Merge"]
+        .into_iter()
+        .filter(|name| posts.and_then(|p| p.get(name)).is_some())
+        .collect();
+    if fork_names.is_empty() {
         let mut st = load_pre(pre)?;
         let raw = build_legacy_from_test(txj, 0, 0, 0, None)?;
         apply_raw(&mut st, &header, &raw)?;
         return Ok(st.state_root());
     }
+    let mut last = [0u8; 32];
+    for fork_name in fork_names {
+        last = run_state_fork(name, test, pre, txj, &mut header, posts, fork_name)?;
+    }
+    Ok(last)
+}
+
+fn run_state_fork(
+    name: &str,
+    test: &json::Json,
+    pre: &json::Json,
+    txj: &json::Json,
+    header: &mut block::Header,
+    posts: Option<&json::Json>,
+    fork_name: &str,
+) -> Result<[u8; 32], String> {
+    if let Some(fork) = crate::fork::Fork::from_name(fork_name) {
+        header.fork = fork;
+        header.blob_max = fork.blob_max();
+        header.blob_target = fork.blob_target();
+        header.blob_fraction = fork.blob_fraction();
+    } else {
+        header.fork = crate::fork::Fork::Cancun;
+    }
+    if let Some(config) = test.get("config") {
+        if let Some(chain) = config.get("chainid").and_then(|v| v.as_str()) {
+            header.chain_id = parse_u64(chain)?;
+        }
+        if let Some(schedule) = config.get("blobSchedule").and_then(|s| s.get(fork_name)) {
+            if let Some(max) = schedule.get("max").and_then(|v| v.as_str()) {
+                header.blob_max = parse_u64(max)?;
+            }
+            if let Some(target) = schedule.get("target").and_then(|v| v.as_str()) {
+                header.blob_target = parse_u64(target)?;
+            }
+            if let Some(frac) = schedule.get("baseFeeUpdateFraction").and_then(|v| v.as_str()) {
+                header.blob_fraction = parse_u64(frac)?;
+            }
+        }
+    }
+    let fork = posts.and_then(|p| p.get(fork_name));
+    let entries: Vec<&json::Json> = match fork.and_then(|f| f.as_array()) {
+        Some(items) => items.iter().collect(),
+        None => Vec::new(),
+    };
     let mut last = [0u8; 32];
     for entry in entries {
         let data_i = index_of(entry, "data");
@@ -712,7 +1079,9 @@ fn run_one_state_test(test: &json::Json) -> Result<[u8; 32], String> {
         last = st.state_root();
         if std::env::var("RATTLE_ETH_ROOTS").is_ok() {
             eprintln!(
-                "post data={} gas={} value={} root=0x{}",
+                "post name={} fork={} data={} gas={} value={} root=0x{}",
+                name,
+                fork_name,
                 data_i,
                 gas_i,
                 value_i,
@@ -901,8 +1270,22 @@ fn header_from_env(env: &json::Json) -> Result<block::Header, String> {
             Some(s) => Some(parse_u64(s)?),
             None => None,
         },
-        parent_beacon_block_root: None,
+        parent_beacon_block_root: match env.get("currentBeaconRoot").or_else(|| env.get("parentBeaconBlockRoot")).and_then(|v| v.as_str()) {
+            Some(s) => Some(parse_b32(s)?),
+            None => None,
+        },
+        requests_hash: None,
+        block_access_list_hash: None,
+        slot_number: match env.get("slotNumber").or_else(|| env.get("currentSlotNumber")).and_then(|v| v.as_str()) {
+            Some(s) => Some(parse_u64(s)?),
+            None => None,
+        },
         block_hashes: Vec::new(),
+        fork: crate::fork::Fork::Cancun,
+        chain_id: 1,
+        blob_max: 6,
+        blob_target: 3,
+        blob_fraction: 3_338_477,
     })
 }
 

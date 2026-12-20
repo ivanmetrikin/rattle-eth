@@ -1,7 +1,7 @@
 from Prim.Native.Nat use ℕ
 from native.Bool use ltb, leb
-from std.Bool use cond, true, false
-from RattleGenerated.Prelude use Bool, Option, Some, None, ◌≡◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌&&◌
+from std.Bool use cond, true, false, ◌||◌
+from RattleGenerated.Prelude use Bool, Option, Some, None, ◌≡◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌&&◌
 
 abbrev pub can_push : ℕ → Bool
 can_push len = ltb len 1024
@@ -32,3 +32,21 @@ absorb_fits filled take = leb take (136 - filled)
 
 abbrev pub jump_ok : ℕ → ℕ → Bool → Bool
 jump_ok dest code_len marked = marked && ltb dest code_len
+
+abbrev pub within : ℕ → ℕ → Bool
+within value cap = leb value cap
+
+abbrev pub dupn_imm : ℕ → Bool
+dupn_imm x = leb x 90 || leb 128 x
+
+abbrev pub exchange_imm : ℕ → Bool
+exchange_imm x = leb x 81 || leb 128 x
+
+abbrev pub floor_tokens : ℕ → ℕ
+floor_tokens data_len = data_len * 4
+
+abbrev pub floor_fits : ℕ → Bool
+floor_fits data_len = leb data_len 4611686018427387903
+
+abbrev pub bal_limit : ℕ → ℕ
+bal_limit gas_limit = gas_limit / 2000

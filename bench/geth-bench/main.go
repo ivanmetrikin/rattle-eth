@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -37,6 +38,7 @@ type workload struct {
 	Storage map[string]string `json:"storage"`
 	Balance string            `json:"balance"`
 	Callee  string            `json:"callee"`
+	Data    string            `json:"data"`
 }
 
 type blockFile struct {
@@ -59,7 +61,7 @@ func main() {
 	if os.Args[1] == "noop" {
 		return
 	}
-	if os.Args[1] == "block" {
+	if os.Args[1] == "block" || os.Args[1] == "block-amsterdam" {
 		path := "bench/block.json"
 		if len(os.Args) > 2 {
 			path = os.Args[2]
@@ -68,7 +70,11 @@ func main() {
 		if len(os.Args) > 3 {
 			iters, _ = parseUint(os.Args[3])
 		}
-		benchBlock(path, iters)
+		benchBlock(path, iters, os.Args[1] == "block-amsterdam")
+		return
+	}
+	if os.Args[1] == "features" {
+		benchFeatures("bench/features.json")
 		return
 	}
 	raw, err := os.ReadFile(os.Args[1])
@@ -198,11 +204,42 @@ func cancunConfig() *params.ChainConfig {
 	cfg := *params.MergedTestChainConfig
 	cfg.PragueTime = nil
 	cfg.OsakaTime = nil
+	cfg.AmsterdamTime = nil
 	cfg.BogotaTime = nil
 	return &cfg
 }
 
+func amsterdamConfig() *params.ChainConfig {
+	cfg := *params.MergedTestChainConfig
+	zero := uint64(0)
+	cfg.ShanghaiTime = &zero
+	cfg.CancunTime = &zero
+	cfg.PragueTime = &zero
+	cfg.OsakaTime = &zero
+	cfg.AmsterdamTime = &zero
+	cfg.BogotaTime = nil
+	return &cfg
+}
+
+func benchFeatures(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		panic(err)
+	}
+	var file workloadFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		panic(err)
+	}
+	for _, w := range file.EVM {
+		benchEVMFork(w, w.Iters, amsterdamConfig())
+	}
+}
+
 func benchEVM(w workload, iters uint64) {
+	benchEVMFork(w, iters, cancunConfig())
+}
+
+func benchEVMFork(w workload, iters uint64, cfg *params.ChainConfig) {
 	code, err := hex.DecodeString(w.Code)
 	if err != nil {
 		panic(err)
@@ -210,7 +247,6 @@ func benchEVM(w workload, iters uint64) {
 	sender := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	target := common.HexToAddress("0x4444444444444444444444444444444444444444")
 	callee := common.HexToAddress("0x5555555555555555555555555555555555555555")
-	cfg := cancunConfig()
 	rules := cfg.Rules(big.NewInt(1), true, 1)
 
 	mem := state.NewDatabaseForTesting()
@@ -265,6 +301,13 @@ func benchEVM(w workload, iters uint64) {
 			Random:      &common.Hash{},
 		}
 		evm := vm.NewEVM(block, db, cfg, vm.Config{})
+		var data []byte
+		if w.Data != "" {
+			data, err = hex.DecodeString(w.Data)
+			if err != nil {
+				panic(err)
+			}
+		}
 		msg := &core.Message{
 			From:      sender,
 			To:        &target,
@@ -273,6 +316,7 @@ func benchEVM(w workload, iters uint64) {
 			GasFeeCap: uint256.NewInt(1),
 			GasTipCap: uint256.NewInt(0),
 			Value:     uint256.NewInt(0),
+			Data:      data,
 		}
 		start := time.Now()
 		res, err := core.ApplyMessage(evm, msg, nil)
@@ -284,7 +328,9 @@ func benchEVM(w workload, iters uint64) {
 			panic(res.Err)
 		}
 		used := res.MaxUsedGas
-		if used >= 21000 {
+		if cfg.IsAmsterdam(big.NewInt(1), 1) {
+			gasTotal += used
+		} else if used >= 21000 {
 			gasTotal += used - 21000
 		} else {
 			gasTotal += used
@@ -295,7 +341,7 @@ func benchEVM(w workload, iters uint64) {
 	fmt.Printf("evm-%s iters=%d total_ns=%d Mgas_s=%.3f gas=%d\n", w.Name, iters, nanos, mgas, gasTotal)
 }
 
-func benchBlock(path string, iters uint64) {
+func benchBlock(path string, iters uint64, amsterdam bool) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		panic(err)
@@ -305,6 +351,13 @@ func benchBlock(path string, iters uint64) {
 		panic(err)
 	}
 	cfg := cancunConfig()
+	label := "block-8-transfers"
+	if amsterdam {
+		cfg = amsterdamConfig()
+		label = "block-8-amsterdam"
+	} else if len(file.Txs) == 50 {
+		label = "block-50-transfers"
+	}
 	rules := cfg.Rules(big.NewInt(1), true, 1)
 	coinbase := common.HexToAddress(file.Header["coinbase"])
 	var last common.Hash
@@ -321,6 +374,9 @@ func benchBlock(path string, iters uint64) {
 			db.CreateAccount(a)
 			bal, _ := new(big.Int).SetString(trim0x(acc.Balance), 16)
 			db.SetBalance(a, uint256.MustFromBig(bal), tracing.BalanceChangeUnspecified)
+		}
+		if amsterdam {
+			loadAmsterdamSystem(db)
 		}
 		header := &types.Header{
 			ParentHash:  common.Hash{},
@@ -350,8 +406,18 @@ func benchBlock(path string, iters uint64) {
 			BaseFee:     header.BaseFee,
 			Random:      &common.Hash{},
 		}
+		if amsterdam {
+			blockCtx.CostPerStateByte = params.CostPerStateByte
+		}
 		evm := vm.NewEVM(blockCtx, db, cfg, vm.Config{})
+		var accessList *bal.ConstructionBlockAccessList
+		if amsterdam {
+			accessList = bal.NewConstructionBlockAccessList()
+			core.ProcessBeaconBlockRoot(common.Hash{}, evm, accessList)
+			core.ProcessParentBlockHash(common.Hash{}, evm, accessList)
+		}
 		var used uint64
+		var logs []*types.Log
 		for _, txhex := range file.Txs {
 			rawTx, err := hex.DecodeString(trim0x(txhex))
 			if err != nil {
@@ -366,6 +432,12 @@ func benchBlock(path string, iters uint64) {
 				panic(err)
 			}
 			used = receipt.CumulativeGasUsed
+			logs = append(logs, receipt.Logs...)
+		}
+		if amsterdam {
+			if _, _, err := core.PostExecution(context.Background(), cfg, header.Number, header.Time, logs, nil, evm, uint32(len(file.Txs)+1)); err != nil {
+				panic(err)
+			}
 		}
 		last = db.IntermediateRoot(rules)
 		nanos += time.Since(start).Nanoseconds()
@@ -373,7 +445,30 @@ func benchBlock(path string, iters uint64) {
 	}
 	secs := float64(nanos) / 1e9
 	mgas := float64(gasTotal) / secs / 1e6
-	fmt.Printf("block-8-transfers iters=%d total_ns=%d Mgas_s=%.3f gas=%d root=%x\n", iters, nanos, mgas, gasTotal, last)
+	fmt.Printf("%s iters=%d total_ns=%d Mgas_s=%.3f gas=%d root=%x\n", label, iters, nanos, mgas, gasTotal, last)
+}
+
+func loadAmsterdamSystem(db *state.StateDB) {
+	raw, err := os.ReadFile("bench/amsterdam-system.json")
+	if err != nil {
+		panic(err)
+	}
+	var contracts map[string]struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &contracts); err != nil {
+		panic(err)
+	}
+	for addr, acc := range contracts {
+		code, err := hex.DecodeString(trim0x(acc.Code))
+		if err != nil {
+			panic(err)
+		}
+		a := common.HexToAddress(addr)
+		db.CreateAccount(a)
+		db.SetNonce(a, 1, tracing.NonceChangeUnspecified)
+		db.SetCode(a, code, tracing.CodeChangeUnspecified)
+	}
 }
 
 func trim0x(s string) string {

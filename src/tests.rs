@@ -138,6 +138,7 @@ fn run_evm_add() -> i32 {
         origin: [0x22u8; 20],
         gas_price: U256::ONE,
         blob_hashes: Vec::new(),
+        authorizations: Vec::new(),
     };
     let mut interp = crate::evm::Interpreter::new(&mut state, block, tx);
     interp.begin();
@@ -168,6 +169,7 @@ fn run_evm_keccak() -> i32 {
             origin: [0x22u8; 20],
             gas_price: U256::ONE,
             blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
         },
     );
     interp.begin();
@@ -366,6 +368,7 @@ fn run_blockhash() -> i32 {
             origin: [0x22u8; 20],
             gas_price: U256::ONE,
             blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
         },
     );
     interp.begin();
@@ -396,5 +399,7 @@ fn dummy_block() -> crate::evm::BlockEnv {
         blob_base_fee: U256::ONE,
         blob_hashes: Vec::new(),
         block_hashes: Vec::new(),
+        fork: crate::fork::Fork::Cancun,
+        slot_number: 0,
     }
 }

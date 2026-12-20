@@ -12,30 +12,166 @@ pub struct PrecompileResult {
 }
 
 pub fn is_precompile(addr: &[u8; 20]) -> bool {
-    addr[..19].iter().all(|&b| b == 0) && addr[19] >= 1 && addr[19] <= 10
+    is_precompile_for(addr, crate::fork::Fork::Cancun)
+}
+
+pub fn is_precompile_for(addr: &[u8; 20], fork: crate::fork::Fork) -> bool {
+    if addr[..18].iter().any(|&b| b != 0) {
+        return false;
+    }
+    if addr[18] == 0 && addr[19] >= 1 && addr[19] <= 10 {
+        return true;
+    }
+    if fork.at_least_prague() && addr[18] == 0 && addr[19] >= 0x0b && addr[19] <= 0x11 {
+        return true;
+    }
+    fork.at_least_osaka() && addr[18] == 0x01 && addr[19] == 0x00
 }
 
 pub fn run(addr: u8, input: &[u8], gas: u64) -> PrecompileResult {
-    match addr {
+    let mut full = [0u8; 20];
+    full[19] = addr;
+    run_for(&full, input, gas, crate::fork::Fork::Cancun)
+}
+
+pub fn run_for(addr: &[u8; 20], input: &[u8], gas: u64, fork: crate::fork::Fork) -> PrecompileResult {
+    if addr[18] == 0x01 && addr[19] == 0x00 {
+        return p256_pre(input, gas);
+    }
+    match addr[19] {
         1 => ecrecover(input, gas),
         2 => sha256_pre(input, gas),
         3 => ripemd_pre(input, gas),
         4 => identity(input, gas),
-        5 => modexp(input, gas),
+        5 => modexp(input, gas, fork),
         6 => bn_add(input, gas),
         7 => bn_mul(input, gas),
         8 => bn_pairing(input, gas),
         9 => blake2f_pre(input, gas),
-        10 => PrecompileResult {
-            success: false,
-            gas_used: gas,
-            output: Vec::new(),
-        },
+        10 => {
+            if gas < 50_000 {
+                fail(gas)
+            } else {
+                match crate::bls12::kzg_point_evaluation(input) {
+                    Ok(output) => PrecompileResult {
+                        success: true,
+                        gas_used: 50_000,
+                        output,
+                    },
+                    Err(()) => fail(gas),
+                }
+            }
+        }
+        0x0b => bls_call(input, gas, 375, crate::bls12::g1_add),
+        0x0c => bls_msm(input, gas, true),
+        0x0d => bls_call(input, gas, 600, crate::bls12::g2_add),
+        0x0e => bls_msm(input, gas, false),
+        0x0f => bls_pairing(input, gas),
+        0x10 => bls_call(input, gas, 5500, crate::bls12::g1_map),
+        0x11 => bls_call(input, gas, 23800, crate::bls12::g2_map),
         _ => PrecompileResult {
             success: false,
             gas_used: gas,
             output: Vec::new(),
         },
+    }
+}
+
+fn bls_call(input: &[u8], gas: u64, cost: u64, f: fn(&[u8]) -> Result<Vec<u8>, ()>) -> PrecompileResult {
+    if gas < cost {
+        return fail(gas);
+    }
+    match f(input) {
+        Ok(output) => PrecompileResult {
+            success: true,
+            gas_used: cost,
+            output,
+        },
+        Err(()) => fail(gas),
+    }
+}
+
+fn bls_msm(input: &[u8], gas: u64, g1: bool) -> PrecompileResult {
+    let pair = if g1 { 160 } else { 288 };
+    if input.is_empty() || input.len() % pair != 0 {
+        return fail(gas);
+    }
+    let k = input.len() / pair;
+    let discount = if g1 {
+        msm_discount(k, &G1_DISCOUNT, 519)
+    } else {
+        msm_discount(k, &G2_DISCOUNT, 524)
+    };
+    let mul = if g1 { 12000u64 } else { 22500u64 };
+    let cost = (k as u64).saturating_mul(mul).saturating_mul(discount) / 1000;
+    if gas < cost {
+        return fail(gas);
+    }
+    let result = if g1 {
+        crate::bls12::g1_msm(input)
+    } else {
+        crate::bls12::g2_msm(input)
+    };
+    match result {
+        Ok(output) => PrecompileResult {
+            success: true,
+            gas_used: cost,
+            output,
+        },
+        Err(()) => fail(gas),
+    }
+}
+
+fn bls_pairing(input: &[u8], gas: u64) -> PrecompileResult {
+    if input.is_empty() || input.len() % 384 != 0 {
+        return fail(gas);
+    }
+    let k = (input.len() / 384) as u64;
+    let cost = 32600u64.saturating_mul(k).saturating_add(37700);
+    if gas < cost {
+        return fail(gas);
+    }
+    match crate::bls12::pairing(input) {
+        Ok(ok) => {
+            let mut output = vec![0u8; 32];
+            if ok {
+                output[31] = 1;
+            }
+            PrecompileResult {
+                success: true,
+                gas_used: cost,
+                output,
+            }
+        }
+        Err(()) => fail(gas),
+    }
+}
+
+fn p256_pre(input: &[u8], gas: u64) -> PrecompileResult {
+    let cost = 6900;
+    if gas < cost {
+        return fail(gas);
+    }
+    let mut output = Vec::new();
+    if crate::p256::verify(input) {
+        output = vec![0u8; 32];
+        output[31] = 1;
+    }
+    PrecompileResult {
+        success: true,
+        gas_used: cost,
+        output,
+    }
+}
+
+fn msm_discount(k: usize, table: &[u16], max: u64) -> u64 {
+    if k == 0 {
+        return max;
+    }
+    if k <= table.len() {
+        table[k - 1] as u64
+    } else {
+        max
     }
 }
 
@@ -222,7 +358,7 @@ fn slice_pad(input: &[u8], start: usize, len: usize) -> Vec<u8> {
     out
 }
 
-fn modexp(input: &[u8], gas: u64) -> PrecompileResult {
+fn modexp(input: &[u8], gas: u64, fork: crate::fork::Fork) -> PrecompileResult {
     // Cancun charges EIP-2565 (Berlin) modexp gas and has no EIP-7823 length cap.
     let b_word = read_word(input, 0);
     let e_word = read_word(input, 32);
@@ -230,8 +366,15 @@ fn modexp(input: &[u8], gas: u64) -> PrecompileResult {
     let b_len = word_u64_or_max(b_word);
     let e_len = word_u64_or_max(e_word);
     let m_len = word_u64_or_max(m_word);
+    if fork.at_least_osaka() && (b_len > 1024 || e_len > 1024 || m_len > 1024) {
+        return fail(gas);
+    }
     let head = modexp_exp_head(input, b_len, e_len);
-    let cost = modexp_gas(b_len, e_len, m_len, head);
+    let cost = if fork.at_least_osaka() {
+        modexp_gas_osaka(b_len, e_len, m_len, head)
+    } else {
+        modexp_gas(b_len, e_len, m_len, head)
+    };
     if cost == u64::MAX || gas < cost {
         return fail(gas);
     }
@@ -309,7 +452,7 @@ fn modexp_gas(b_len: u64, e_len: u64, m_len: u64, exp_head: U256) -> u64 {
         Some(v) => v,
         None => return u64::MAX,
     };
-    let iter = iteration_count(e_len, exp_head);
+    let iter = iteration_count(e_len, exp_head, false);
     let product = (multiplication as u128).saturating_mul(iter as u128);
     let gas = product / 3;
     if gas > u64::MAX as u128 {
@@ -321,10 +464,29 @@ fn modexp_gas(b_len: u64, e_len: u64, m_len: u64, exp_head: U256) -> u64 {
     }
 }
 
-fn iteration_count(e_len: u64, exp_head: U256) -> u64 {
+fn modexp_gas_osaka(b_len: u64, e_len: u64, m_len: u64, exp_head: U256) -> u64 {
+    let max_len = core::cmp::max(b_len, m_len);
+    let complexity = if max_len <= 32 {
+        16
+    } else {
+        let words = max_len.saturating_add(7) / 8;
+        2u64.saturating_mul(words.saturating_mul(words))
+    };
+    let iter = iteration_count(e_len, exp_head, true);
+    let gas = complexity.saturating_mul(iter);
+    if gas < 500 {
+        500
+    } else {
+        gas
+    }
+}
+
+fn iteration_count(e_len: u64, exp_head: U256, osaka: bool) -> u64 {
     let mut bits = 0u64;
     if e_len > 32 {
-        bits = (e_len - 32).saturating_mul(8);
+        // EIP-2565 counts 8 bits per extra exponent byte. EIP-7883 counts 16.
+        let per_byte = if osaka { 16 } else { 8 };
+        bits = (e_len - 32).saturating_mul(per_byte);
     }
     let bl = bit_length_u256(exp_head);
     if bl > 0 {
@@ -546,3 +708,5 @@ fn shl1(a: &[u32]) -> Vec<u32> {
     }
     out
 }
+const G1_DISCOUNT: [u16; 128] = [1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665, 661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627, 625, 623, 621, 619, 617, 615, 613, 611, 609, 608, 606, 604, 603, 601, 599, 598, 596, 595, 593, 592, 591, 589, 588, 586, 585, 584, 582, 581, 580, 579, 577, 576, 575, 574, 573, 572, 570, 569, 568, 567, 566, 565, 564, 563, 562, 561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 551, 550, 549, 548, 547, 547, 546, 545, 544, 543, 542, 541, 540, 540, 539, 538, 537, 536, 536, 535, 534, 533, 532, 532, 531, 530, 529, 528, 528, 527, 526, 525, 525, 524, 523, 522, 522, 521, 520, 520, 519];
+const G2_DISCOUNT: [u16; 128] = [1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717, 711, 704, 699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646, 643, 640, 637, 634, 632, 629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607, 606, 604, 602, 600, 598, 597, 595, 593, 592, 590, 589, 587, 586, 584, 583, 582, 580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568, 567, 566, 565, 563, 562, 561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549, 548, 547, 546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535, 534, 533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524];

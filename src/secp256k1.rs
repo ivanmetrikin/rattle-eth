@@ -6,8 +6,8 @@
 //! table of odd multiples of the generator.
 
 use crate::keccak::keccak256;
+use crate::secp_g_tables::{PRE_G, PRE_G128};
 use crate::u256::U256;
-use std::sync::OnceLock;
 
 const FE_P: Fe = Fe {
     l: [
@@ -17,7 +17,6 @@ const FE_P: Fe = Fe {
         0xffffffffffffffff,
     ],
 };
-const FE_C: u64 = 0x1_0000_03d1;
 const FE_BETA: Fe = Fe {
     l: [
         0xc1396c28719501ee,
@@ -26,35 +25,6 @@ const FE_BETA: Fe = Fe {
         0x7ae96a2b657c0710,
     ],
 };
-const FE_GX: Fe = Fe {
-    l: [
-        0x59f2815b16f81798,
-        0x029bfcdb2dce28d9,
-        0x55a06295ce870b07,
-        0x79be667ef9dcbbac,
-    ],
-};
-const FE_GY: Fe = Fe {
-    l: [
-        0x9c47d08ffb10d4b8,
-        0xfd17b448a6855419,
-        0x5da4fbfc0e1108a8,
-        0x483ada7726a3c465,
-    ],
-};
-const FE_EXP_INV: [u64; 4] = [
-    0xfffffffefffffc2d,
-    0xffffffffffffffff,
-    0xffffffffffffffff,
-    0xffffffffffffffff,
-];
-const FE_EXP_SQRT: [u64; 4] = [
-    0xffffffffbfffff0c,
-    0xffffffffffffffff,
-    0xffffffffffffffff,
-    0x3fffffffffffffff,
-];
-
 const SC_N: Sc = Sc {
     l: [
         0xbfd25e8cd0364141,
@@ -64,18 +34,11 @@ const SC_N: Sc = Sc {
     ],
 };
 const SC_NC: [u64; 3] = [0x402da1732fc9bebf, 0x4551231950b75fc4, 0x1];
-const SC_EXP_INV: [u64; 4] = [
-    0xbfd25e8cd036413f,
-    0xbaaedce6af48a03b,
-    0xfffffffffffffffe,
-    0xffffffffffffffff,
-];
 
 // GLV lattice basis. a1 + b1*lambda ≡ 0 and a2 + b2*lambda ≡ 0 (mod n).
 const GLV_A1: [u64; 2] = [0xe86c90e49284eb15, 0x3086d221a7d46bcd];
 const GLV_MINUS_B1: [u64; 2] = [0x6f547fa90abfe4c3, 0xe4437ed6010e8828];
 const GLV_A2: [u64; 3] = [0x57c1108d9d44cfd8, 0x14ca50f7a8e2f3f6, 0x1];
-const GLV_B2: [u64; 2] = [0xe86c90e49284eb15, 0x3086d221a7d46bcd];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fe {
@@ -106,12 +69,9 @@ struct SignedSc {
     mag: Sc,
 }
 
-struct Tables {
-    g: [Affine; 8],
-    ge: [Affine; 8],
-}
-
-static TABLES: OnceLock<Tables> = OnceLock::new();
+const WINDOW_G: u32 = 15;
+const WINDOW_A: u32 = 5;
+const A_TABLE_SIZE: usize = 1 << (WINDOW_A - 2);
 
 fn fe_zero() -> Fe {
     Fe { l: [0, 0, 0, 0] }
@@ -205,14 +165,6 @@ fn fe_add(a: Fe, b: Fe) -> Fe {
     out
 }
 
-fn fe_add_c(a: Fe) -> Fe {
-    let (sum, carry) = add4(a.l, [FE_C, 0, 0, 0]);
-    let mut out = Fe { l: sum };
-    if carry != 0 {
-        out = fe_add_c(out);
-    }
-    out
-}
 #[inline(always)]
 fn fe_sub(a: Fe, b: Fe) -> Fe {
     let d0 = a.l[0] as u128 + (1u128 << 64) - b.l[0] as u128;
@@ -400,23 +352,378 @@ fn fe_mul(a: Fe, b: Fe) -> Fe {
 }
 
 #[inline(always)]
-fn fe_sqr(a: Fe) -> Fe {
-    fe_mul(a, a)
+fn sqr_wide4(a: [u64; 4]) -> [u64; 8] {
+    let mut t = [0u64; 8];
+
+    let (v, c) = a[0].carrying_mul(a[1], 0);
+    t[1] = v;
+    let (v, c) = a[0].carrying_mul(a[2], c);
+    t[2] = v;
+    let (v, c) = a[0].carrying_mul(a[3], c);
+    t[3] = v;
+    t[4] = c;
+
+    let (v, c) = a[1].carrying_mul_add(a[2], 0, t[3]);
+    t[3] = v;
+    let (v, c) = a[1].carrying_mul_add(a[3], c, t[4]);
+    t[4] = v;
+    t[5] = c;
+
+    let (v, c) = a[2].carrying_mul_add(a[3], 0, t[5]);
+    t[5] = v;
+    t[6] = c;
+
+    let mut cbit = 0u64;
+    let n1 = (t[1] << 1) | cbit;
+    cbit = t[1] >> 63;
+    t[1] = n1;
+    let n2 = (t[2] << 1) | cbit;
+    cbit = t[2] >> 63;
+    t[2] = n2;
+    let n3 = (t[3] << 1) | cbit;
+    cbit = t[3] >> 63;
+    t[3] = n3;
+    let n4 = (t[4] << 1) | cbit;
+    cbit = t[4] >> 63;
+    t[4] = n4;
+    let n5 = (t[5] << 1) | cbit;
+    cbit = t[5] >> 63;
+    t[5] = n5;
+    let n6 = (t[6] << 1) | cbit;
+    cbit = t[6] >> 63;
+    t[6] = n6;
+    t[7] = cbit;
+
+    let (lo, hi) = a[0].carrying_mul(a[0], 0);
+    t[0] = lo;
+    let (v, c) = t[1].carrying_add(hi, false);
+    t[1] = v;
+    let (lo, hi) = a[1].carrying_mul(a[1], 0);
+    let (v, c1) = t[2].carrying_add(lo, c);
+    t[2] = v;
+    let (v, c2) = t[3].carrying_add(hi, c1);
+    t[3] = v;
+    let (lo, hi) = a[2].carrying_mul(a[2], 0);
+    let (v, c1) = t[4].carrying_add(lo, c2);
+    t[4] = v;
+    let (v, c2) = t[5].carrying_add(hi, c1);
+    t[5] = v;
+    let (lo, hi) = a[3].carrying_mul(a[3], 0);
+    let (v, c1) = t[6].carrying_add(lo, c2);
+    t[6] = v;
+    let (v, _) = t[7].carrying_add(hi, c1);
+    t[7] = v;
+    t
 }
 
-fn fe_pow(base: Fe, exp: [u64; 4]) -> Fe {
-    let mut result = fe_one();
-    let mut i = 256;
-    while i > 0 {
-        i -= 1;
-        result = fe_sqr(result);
-        if (exp[i / 64] >> (i % 64)) & 1 == 1 {
-            result = fe_mul(result, base);
+#[inline(always)]
+fn fe_sqr(a: Fe) -> Fe {
+    fe_reduce8(sqr_wide4(a.l))
+}
+
+const M62: u64 = u64::MAX >> 2;
+
+#[derive(Clone, Copy)]
+struct Signed62 {
+    v: [i64; 5],
+}
+
+struct ModInfo {
+    modulus: Signed62,
+    inv62: u64,
+}
+
+const MODINFO_FE: ModInfo = ModInfo {
+    modulus: Signed62 {
+        v: [-0x1000003d1, 0, 0, 0, 256],
+    },
+    inv62: 0x27c7f6e22ddacacf,
+};
+
+const MODINFO_SC: ModInfo = ModInfo {
+    modulus: Signed62 {
+        v: [
+            0x3fd25e8cd0364141,
+            0x2abb739abd2280ee,
+            -0x15,
+            0,
+            256,
+        ],
+    },
+    inv62: 0x34f20099aa774ec1,
+};
+
+fn limbs_to_signed62(l: [u64; 4]) -> Signed62 {
+    Signed62 {
+        v: [
+            (l[0] & M62) as i64,
+            (((l[0] >> 62) | (l[1] << 2)) & M62) as i64,
+            (((l[1] >> 60) | (l[2] << 4)) & M62) as i64,
+            (((l[2] >> 58) | (l[3] << 6)) & M62) as i64,
+            (l[3] >> 56) as i64,
+        ],
+    }
+}
+
+fn signed62_to_limbs(a: Signed62) -> [u64; 4] {
+    let a0 = a.v[0] as u64;
+    let a1 = a.v[1] as u64;
+    let a2 = a.v[2] as u64;
+    let a3 = a.v[3] as u64;
+    let a4 = a.v[4] as u64;
+    [
+        a0 | (a1 << 62),
+        (a1 >> 2) | (a2 << 60),
+        (a2 >> 4) | (a3 << 58),
+        (a3 >> 6) | (a4 << 56),
+    ]
+}
+
+fn i128_mul_i64(a: i64, b: i64) -> i128 {
+    (a as i128) * (b as i128)
+}
+
+fn divsteps_62_var(eta_in: i64, f0: u64, g0: u64) -> (i64, i64, i64, i64, i64) {
+    let mut eta = eta_in;
+    let mut u = 1u64;
+    let mut v = 0u64;
+    let mut q = 0u64;
+    let mut r = 1u64;
+    let mut f = f0;
+    let mut g = g0;
+    let mut i = 62i32;
+    loop {
+        let zeros = (g | (u64::MAX << (i as u32))).trailing_zeros() as i32;
+        g >>= zeros as u32;
+        u <<= zeros as u32;
+        v <<= zeros as u32;
+        eta -= zeros as i64;
+        i -= zeros;
+        if i == 0 {
+            break;
+        }
+        let mut w: u64;
+        if eta < 0 {
+            eta = -eta;
+            let tmpf = f;
+            f = g;
+            g = tmpf.wrapping_neg();
+            let tmpu = u;
+            u = q;
+            q = tmpu.wrapping_neg();
+            let tmpv = v;
+            v = r;
+            r = tmpv.wrapping_neg();
+            let mut limit = (eta as i32) + 1;
+            if limit > i {
+                limit = i;
+            }
+            let m = (u64::MAX >> ((64 - limit) as u32)) & 63;
+            w = f.wrapping_mul(g).wrapping_mul(f.wrapping_mul(f).wrapping_sub(2)) & m;
+        } else {
+            let mut limit = (eta as i32) + 1;
+            if limit > i {
+                limit = i;
+            }
+            let m = (u64::MAX >> ((64 - limit) as u32)) & 15;
+            w = f.wrapping_add((f.wrapping_add(1) & 4) << 1);
+            w = w.wrapping_neg().wrapping_mul(g) & m;
+        }
+        g = g.wrapping_add(f.wrapping_mul(w));
+        q = q.wrapping_add(u.wrapping_mul(w));
+        r = r.wrapping_add(v.wrapping_mul(w));
+    }
+    (eta, u as i64, v as i64, q as i64, r as i64)
+}
+
+fn update_fg_62_var(len: usize, f: &mut Signed62, g: &mut Signed62, u: i64, v: i64, q: i64, r: i64) {
+    let mut cf = i128_mul_i64(u, f.v[0]) + i128_mul_i64(v, g.v[0]);
+    let mut cg = i128_mul_i64(q, f.v[0]) + i128_mul_i64(r, g.v[0]);
+    cf >>= 62;
+    cg >>= 62;
+    let mut i = 1;
+    while i < len {
+        cf += i128_mul_i64(u, f.v[i]) + i128_mul_i64(v, g.v[i]);
+        cg += i128_mul_i64(q, f.v[i]) + i128_mul_i64(r, g.v[i]);
+        f.v[i - 1] = ((cf as u64) & M62) as i64;
+        g.v[i - 1] = ((cg as u64) & M62) as i64;
+        cf >>= 62;
+        cg >>= 62;
+        i += 1;
+    }
+    f.v[len - 1] = cf as i64;
+    g.v[len - 1] = cg as i64;
+}
+
+fn update_de_62(d: &mut Signed62, e: &mut Signed62, u: i64, v: i64, q: i64, r: i64, info: &ModInfo) {
+    let sd = d.v[4] >> 63;
+    let se = e.v[4] >> 63;
+    let mut md = (u & sd).wrapping_add(v & se);
+    let mut me = (q & sd).wrapping_add(r & se);
+    let mut cd = i128_mul_i64(u, d.v[0]) + i128_mul_i64(v, e.v[0]);
+    let mut ce = i128_mul_i64(q, d.v[0]) + i128_mul_i64(r, e.v[0]);
+    md = md.wrapping_sub(((info.inv62.wrapping_mul(cd as u64).wrapping_add(md as u64)) & M62) as i64);
+    me = me.wrapping_sub(((info.inv62.wrapping_mul(ce as u64).wrapping_add(me as u64)) & M62) as i64);
+    cd += i128_mul_i64(info.modulus.v[0], md);
+    ce += i128_mul_i64(info.modulus.v[0], me);
+    cd >>= 62;
+    ce >>= 62;
+    cd += i128_mul_i64(u, d.v[1]) + i128_mul_i64(v, e.v[1]);
+    ce += i128_mul_i64(q, d.v[1]) + i128_mul_i64(r, e.v[1]);
+    if info.modulus.v[1] != 0 {
+        cd += i128_mul_i64(info.modulus.v[1], md);
+        ce += i128_mul_i64(info.modulus.v[1], me);
+    }
+    d.v[0] = ((cd as u64) & M62) as i64;
+    e.v[0] = ((ce as u64) & M62) as i64;
+    cd >>= 62;
+    ce >>= 62;
+    cd += i128_mul_i64(u, d.v[2]) + i128_mul_i64(v, e.v[2]);
+    ce += i128_mul_i64(q, d.v[2]) + i128_mul_i64(r, e.v[2]);
+    if info.modulus.v[2] != 0 {
+        cd += i128_mul_i64(info.modulus.v[2], md);
+        ce += i128_mul_i64(info.modulus.v[2], me);
+    }
+    d.v[1] = ((cd as u64) & M62) as i64;
+    e.v[1] = ((ce as u64) & M62) as i64;
+    cd >>= 62;
+    ce >>= 62;
+    cd += i128_mul_i64(u, d.v[3]) + i128_mul_i64(v, e.v[3]);
+    ce += i128_mul_i64(q, d.v[3]) + i128_mul_i64(r, e.v[3]);
+    if info.modulus.v[3] != 0 {
+        cd += i128_mul_i64(info.modulus.v[3], md);
+        ce += i128_mul_i64(info.modulus.v[3], me);
+    }
+    d.v[2] = ((cd as u64) & M62) as i64;
+    e.v[2] = ((ce as u64) & M62) as i64;
+    cd >>= 62;
+    ce >>= 62;
+    cd += i128_mul_i64(u, d.v[4]) + i128_mul_i64(v, e.v[4]);
+    ce += i128_mul_i64(q, d.v[4]) + i128_mul_i64(r, e.v[4]);
+    cd += i128_mul_i64(info.modulus.v[4], md);
+    ce += i128_mul_i64(info.modulus.v[4], me);
+    d.v[3] = ((cd as u64) & M62) as i64;
+    e.v[3] = ((ce as u64) & M62) as i64;
+    cd >>= 62;
+    ce >>= 62;
+    d.v[4] = cd as i64;
+    e.v[4] = ce as i64;
+}
+
+fn normalize_62(r: &mut Signed62, sign: i64, info: &ModInfo) {
+    let mut r0 = r.v[0];
+    let mut r1 = r.v[1];
+    let mut r2 = r.v[2];
+    let mut r3 = r.v[3];
+    let mut r4 = r.v[4];
+    let cond_add = r4 >> 63;
+    r0 = r0.wrapping_add(info.modulus.v[0] & cond_add);
+    r1 = r1.wrapping_add(info.modulus.v[1] & cond_add);
+    r2 = r2.wrapping_add(info.modulus.v[2] & cond_add);
+    r3 = r3.wrapping_add(info.modulus.v[3] & cond_add);
+    r4 = r4.wrapping_add(info.modulus.v[4] & cond_add);
+    let cond_negate = sign >> 63;
+    r0 = (r0 ^ cond_negate).wrapping_sub(cond_negate);
+    r1 = (r1 ^ cond_negate).wrapping_sub(cond_negate);
+    r2 = (r2 ^ cond_negate).wrapping_sub(cond_negate);
+    r3 = (r3 ^ cond_negate).wrapping_sub(cond_negate);
+    r4 = (r4 ^ cond_negate).wrapping_sub(cond_negate);
+    r1 = r1.wrapping_add(r0 >> 62);
+    r0 &= M62 as i64;
+    r2 = r2.wrapping_add(r1 >> 62);
+    r1 &= M62 as i64;
+    r3 = r3.wrapping_add(r2 >> 62);
+    r2 &= M62 as i64;
+    r4 = r4.wrapping_add(r3 >> 62);
+    r3 &= M62 as i64;
+    let cond_add = r4 >> 63;
+    r0 = r0.wrapping_add(info.modulus.v[0] & cond_add);
+    r1 = r1.wrapping_add(info.modulus.v[1] & cond_add);
+    r2 = r2.wrapping_add(info.modulus.v[2] & cond_add);
+    r3 = r3.wrapping_add(info.modulus.v[3] & cond_add);
+    r4 = r4.wrapping_add(info.modulus.v[4] & cond_add);
+    r1 = r1.wrapping_add(r0 >> 62);
+    r0 &= M62 as i64;
+    r2 = r2.wrapping_add(r1 >> 62);
+    r1 &= M62 as i64;
+    r3 = r3.wrapping_add(r2 >> 62);
+    r2 &= M62 as i64;
+    r4 = r4.wrapping_add(r3 >> 62);
+    r3 &= M62 as i64;
+    r.v[0] = r0;
+    r.v[1] = r1;
+    r.v[2] = r2;
+    r.v[3] = r3;
+    r.v[4] = r4;
+}
+
+fn modinv64_var(x: Signed62, info: &ModInfo) -> Signed62 {
+    let mut d = Signed62 { v: [0, 0, 0, 0, 0] };
+    let mut e = Signed62 { v: [1, 0, 0, 0, 0] };
+    let mut f = info.modulus;
+    let mut g = x;
+    let mut eta = -1i64;
+    let mut len = 5usize;
+    let mut steps = 0;
+    loop {
+        let (eta_n, u, v, q, r) = divsteps_62_var(eta, f.v[0] as u64, g.v[0] as u64);
+        eta = eta_n;
+        update_de_62(&mut d, &mut e, u, v, q, r, info);
+        update_fg_62_var(len, &mut f, &mut g, u, v, q, r);
+        if g.v[0] == 0 {
+            let mut cond = 0i64;
+            let mut j = 1;
+            while j < len {
+                cond |= g.v[j];
+                j += 1;
+            }
+            if cond == 0 {
+                break;
+            }
+        }
+        let fn_ = f.v[len - 1];
+        let gn = g.v[len - 1];
+        let mut cond = ((len as i64) - 2) >> 63;
+        cond |= fn_ ^ (fn_ >> 63);
+        cond |= gn ^ (gn >> 63);
+        if cond == 0 {
+            f.v[len - 2] |= ((fn_ as u64) << 62) as i64;
+            g.v[len - 2] |= ((gn as u64) << 62) as i64;
+            len -= 1;
+        }
+        steps += 1;
+        if steps > 16 {
+            break;
         }
     }
-    result
+    normalize_62(&mut d, f.v[len - 1], info);
+    d
 }
-#[inline(always)]
+
+fn fe_inv_safegcd(x: Fe) -> Fe {
+    if fe_is_zero(x) {
+        return fe_zero();
+    }
+    let s = modinv64_var(limbs_to_signed62(x.l), &MODINFO_FE);
+    Fe {
+        l: signed62_to_limbs(s),
+    }
+}
+
+fn sc_inv_safegcd(x: Sc) -> Sc {
+    if sc_is_zero(x) {
+        return sc_zero();
+    }
+    let s = modinv64_var(limbs_to_signed62(x.l), &MODINFO_SC);
+    Sc {
+        l: signed62_to_limbs(s),
+    }
+}
+
+fn fe_inv(x: Fe) -> Fe {
+    fe_inv_safegcd(x)
+}
+
 fn fe_sqr_n(mut a: Fe, n: u32) -> Fe {
     let mut i = 0;
     while i < n {
@@ -426,105 +733,6 @@ fn fe_sqr_n(mut a: Fe, n: u32) -> Fe {
     a
 }
 
-#[inline(always)]
-fn fe_half_if_even(a: Fe) -> Fe {
-    if a.l[0] & 1 == 0 {
-        Fe {
-            l: [
-                (a.l[0] >> 1) | (a.l[1] << 63),
-                (a.l[1] >> 1) | (a.l[2] << 63),
-                (a.l[2] >> 1) | (a.l[3] << 63),
-                a.l[3] >> 1,
-            ],
-        }
-    } else {
-        let (sum, carry) = add4(a.l, FE_P.l);
-        let mut out = Fe {
-            l: [
-                (sum[0] >> 1) | (sum[1] << 63),
-                (sum[1] >> 1) | (sum[2] << 63),
-                (sum[2] >> 1) | (sum[3] << 63),
-                sum[3] >> 1,
-            ],
-        };
-        if carry != 0 {
-            out.l[3] |= 1u64 << 63;
-        }
-        out
-    }
-}
-
-fn fe_sub_raw(a: Fe, b: Fe) -> Fe {
-    let (diff, _) = sub4(a.l, b.l);
-    Fe { l: diff }
-}
-
-fn fe_inv_gcd(a: Fe) -> Fe {
-    let mut u = a;
-    let mut v = FE_P;
-    let mut x1 = fe_one();
-    let mut x2 = fe_zero();
-    while !fe_is_zero(u) && !fe_is_zero(v) {
-        while u.l[0] & 1 == 0 {
-            u = Fe {
-                l: [
-                    (u.l[0] >> 1) | (u.l[1] << 63),
-                    (u.l[1] >> 1) | (u.l[2] << 63),
-                    (u.l[2] >> 1) | (u.l[3] << 63),
-                    u.l[3] >> 1,
-                ],
-            };
-            x1 = fe_half_if_even(x1);
-        }
-        while v.l[0] & 1 == 0 {
-            v = Fe {
-                l: [
-                    (v.l[0] >> 1) | (v.l[1] << 63),
-                    (v.l[1] >> 1) | (v.l[2] << 63),
-                    (v.l[2] >> 1) | (v.l[3] << 63),
-                    v.l[3] >> 1,
-                ],
-            };
-            x2 = fe_half_if_even(x2);
-        }
-        if fe_gte(u, v) {
-            u = fe_sub_raw(u, v);
-            x1 = fe_sub(x1, x2);
-        } else {
-            v = fe_sub_raw(v, u);
-            x2 = fe_sub(x2, x1);
-        }
-    }
-    if !fe_is_zero(u) {
-        x1
-    } else {
-        x2
-    }
-}
-
-fn fe_inv(x: Fe) -> Fe {
-    fe_inv_chain(x)
-}
-
-fn fe_inv_chain(x: Fe) -> Fe {
-    // Addition chain for p-2.
-    let x2 = fe_mul(fe_sqr(x), x);
-    let x3 = fe_mul(fe_sqr(x2), x);
-    let x6 = fe_mul(fe_sqr_n(x3, 3), x3);
-    let x9 = fe_mul(fe_sqr_n(x6, 3), x3);
-    let x11 = fe_mul(fe_sqr_n(x9, 2), x2);
-    let x22 = fe_mul(fe_sqr_n(x11, 11), x11);
-    let x44 = fe_mul(fe_sqr_n(x22, 22), x22);
-    let x88 = fe_mul(fe_sqr_n(x44, 44), x44);
-    let x176 = fe_mul(fe_sqr_n(x88, 88), x88);
-    let x220 = fe_mul(fe_sqr_n(x176, 44), x44);
-    let x223 = fe_mul(fe_sqr_n(x220, 3), x3);
-    let mut t = fe_mul(fe_sqr_n(x223, 23), x22);
-    t = fe_mul(fe_sqr_n(t, 7), x2);
-    t = fe_mul(fe_sqr_n(t, 2), x3);
-    fe_mul(fe_sqr_n(t, 1), x3)
-}
-#[inline(always)]
 fn fe_sqrt(x: Fe) -> Fe {
     // Addition chain for (p+1)/4. p % 4 == 3, so this is a square root.
     let x2 = fe_mul(fe_sqr(x), x);
@@ -740,86 +948,10 @@ fn sc_neg(a: Sc) -> Sc {
     }
 }
 #[inline(always)]
-fn sc_half_if_even(a: Sc, modulus: Sc) -> Sc {
-    if a.l[0] & 1 == 0 {
-        sc_shr1(a)
-    } else {
-        let (sum, carry) = add4(a.l, modulus.l);
-        let mut shifted = sc_shr1(Sc { l: sum });
-        if carry != 0 {
-            shifted.l[3] |= 1u64 << 63;
-        }
-        shifted
-    }
-}
-
 fn sc_inv(a: Sc) -> Sc {
-    // Variable-time binary extended gcd.
-    let mut u = a;
-    let mut v = SC_N;
-    let mut x1 = Sc { l: [1, 0, 0, 0] };
-    let mut x2 = sc_zero();
-    while !sc_is_zero(u) && !sc_is_zero(v) {
-        while u.l[0] & 1 == 0 {
-            u = sc_shr1(u);
-            x1 = sc_half_if_even(x1, SC_N);
-        }
-        while v.l[0] & 1 == 0 {
-            v = sc_shr1(v);
-            x2 = sc_half_if_even(x2, SC_N);
-        }
-        if sc_gte(u, v) {
-            u = sc_sub_raw(u, v);
-            x1 = sc_sub(x1, x2);
-        } else {
-            v = sc_sub_raw(v, u);
-            x2 = sc_sub(x2, x1);
-        }
-    }
-    if !sc_is_zero(u) {
-        x1
-    } else {
-        x2
-    }
+    sc_inv_safegcd(a)
 }
 
-fn sc_sub_raw(a: Sc, b: Sc) -> Sc {
-    let (diff, _) = sub4(a.l, b.l);
-    Sc { l: diff }
-}
-
-fn sc_inv_window(a: Sc) -> Sc {
-    // 4-bit window exponentiation for n-2.
-    let mut table = [Sc { l: [1, 0, 0, 0] }; 16];
-    table[1] = a;
-    let mut i = 2;
-    while i < 16 {
-        table[i] = sc_mul(table[i - 1], a);
-        i += 1;
-    }
-    let mut result = Sc { l: [1, 0, 0, 0] };
-    let mut started = false;
-    let mut nibble = 64;
-    while nibble > 0 {
-        nibble -= 1;
-        let limb = SC_EXP_INV[nibble / 16];
-        let shift = (nibble % 16) * 4;
-        let win = ((limb >> shift) & 0xf) as usize;
-        if started {
-            result = sc_mul(result, result);
-            result = sc_mul(result, result);
-            result = sc_mul(result, result);
-            result = sc_mul(result, result);
-        }
-        if win != 0 {
-            result = sc_mul(result, table[win]);
-            started = true;
-        } else if started {
-            // window of zeros still consumed the four squares above
-        }
-    }
-    result
-}
 fn sc_shr1(a: Sc) -> Sc {
     Sc {
         l: [
@@ -865,24 +997,52 @@ fn jac_from_affine(p: Affine) -> Jacobian {
 
 
 #[inline(always)]
+fn fe_half(a: Fe) -> Fe {
+    if a.l[0] & 1 == 0 {
+        Fe {
+            l: [
+                (a.l[0] >> 1) | (a.l[1] << 63),
+                (a.l[1] >> 1) | (a.l[2] << 63),
+                (a.l[2] >> 1) | (a.l[3] << 63),
+                a.l[3] >> 1,
+            ],
+        }
+    } else {
+        let (sum, carry) = add4(a.l, FE_P.l);
+        let mut out = Fe {
+            l: [
+                (sum[0] >> 1) | (sum[1] << 63),
+                (sum[1] >> 1) | (sum[2] << 63),
+                (sum[2] >> 1) | (sum[3] << 63),
+                sum[3] >> 1,
+            ],
+        };
+        if carry != 0 {
+            out.l[3] |= 1u64 << 63;
+        }
+        out
+    }
+}
+
 fn jac_double(p: Jacobian) -> Jacobian {
     if jac_is_inf(p) || fe_is_zero(p.y) {
         return jac_inf();
     }
-    let a = fe_sqr(p.x);
-    let b = fe_sqr(p.y);
-    let c = fe_sqr(b);
-    let xb = fe_add(p.x, b);
-    let mut d = fe_sub(fe_sub(fe_sqr(xb), a), c);
-    d = fe_dbl(d);
-    let e = fe_add(fe_dbl(a), a);
-    let f = fe_sqr(e);
-    let x3 = fe_sub(f, fe_dbl(d));
-    let mut c8 = fe_dbl(c);
-    c8 = fe_dbl(c8);
-    c8 = fe_dbl(c8);
-    let y3 = fe_sub(fe_mul(e, fe_sub(d, x3)), c8);
-    let z3 = fe_mul(fe_dbl(p.y), p.z);
+    let mut s = fe_sqr(p.y);
+    let mut l = fe_sqr(p.x);
+    l = fe_add(fe_dbl(l), l);
+    l = fe_half(l);
+    let mut t = fe_neg(s);
+    t = fe_mul(t, p.x);
+    let mut x3 = fe_sqr(l);
+    x3 = fe_add(x3, t);
+    x3 = fe_add(x3, t);
+    s = fe_sqr(s);
+    t = fe_add(t, x3);
+    let mut y3 = fe_mul(t, l);
+    y3 = fe_add(y3, s);
+    y3 = fe_neg(y3);
+    let z3 = fe_mul(p.y, p.z);
     Jacobian {
         x: x3,
         y: y3,
@@ -891,37 +1051,89 @@ fn jac_double(p: Jacobian) -> Jacobian {
 }
 
 #[inline(always)]
-fn jac_add(p: Jacobian, q: Jacobian) -> Jacobian {
+fn jac_add_mixed(p: Jacobian, q: Affine) -> Jacobian {
+    jac_add_mixed_h(p, q).0
+}
+
+fn jac_add_mixed_h(p: Jacobian, q: Affine) -> (Jacobian, Fe) {
     if jac_is_inf(p) {
-        return q;
+        return (jac_from_affine(q), fe_one());
     }
-    if jac_is_inf(q) {
-        return p;
-    }
-    let z1z1 = fe_sqr(p.z);
-    let z2z2 = fe_sqr(q.z);
-    let u1 = fe_mul(p.x, z2z2);
-    let u2 = fe_mul(q.x, z1z1);
-    let s1 = fe_mul(p.y, fe_mul(q.z, z2z2));
-    let s2 = fe_mul(q.y, fe_mul(p.z, z1z1));
+    let z12 = fe_sqr(p.z);
+    let u1 = p.x;
+    let u2 = fe_mul(q.x, z12);
+    let s1 = p.y;
+    let mut s2 = fe_mul(q.y, z12);
+    s2 = fe_mul(s2, p.z);
     let h = fe_sub(u2, u1);
-    let rr = fe_sub(s2, s1);
+    let i = fe_sub(s1, s2);
     if fe_is_zero(h) {
-        if fe_is_zero(rr) {
+        if fe_is_zero(i) {
+            return (jac_double(p), fe_one());
+        }
+        return (jac_inf(), fe_zero());
+    }
+    let z3 = fe_mul(p.z, h);
+    let mut h2 = fe_sqr(h);
+    h2 = fe_neg(h2);
+    let mut h3 = fe_mul(h2, h);
+    let mut t = fe_mul(u1, h2);
+    let mut x3 = fe_sqr(i);
+    x3 = fe_add(x3, h3);
+    x3 = fe_add(x3, t);
+    x3 = fe_add(x3, t);
+    t = fe_add(t, x3);
+    let mut y3 = fe_mul(t, i);
+    h3 = fe_mul(h3, s1);
+    y3 = fe_add(y3, h3);
+    (
+        Jacobian {
+            x: x3,
+            y: y3,
+            z: z3,
+        },
+        h,
+    )
+}
+
+fn jac_add_zinv(p: Jacobian, q: Affine, bzinv: Fe) -> Jacobian {
+    if jac_is_inf(p) {
+        let bzinv2 = fe_sqr(bzinv);
+        let bzinv3 = fe_mul(bzinv2, bzinv);
+        return Jacobian {
+            x: fe_mul(q.x, bzinv2),
+            y: fe_mul(q.y, bzinv3),
+            z: fe_one(),
+        };
+    }
+    let az = fe_mul(p.z, bzinv);
+    let z12 = fe_sqr(az);
+    let u1 = p.x;
+    let u2 = fe_mul(q.x, z12);
+    let s1 = p.y;
+    let mut s2 = fe_mul(q.y, z12);
+    s2 = fe_mul(s2, az);
+    let h = fe_sub(u2, u1);
+    let i = fe_sub(s1, s2);
+    if fe_is_zero(h) {
+        if fe_is_zero(i) {
             return jac_double(p);
         }
         return jac_inf();
     }
-    let i = fe_sqr(fe_dbl(h));
-    let j = fe_mul(h, i);
-    let r = fe_dbl(rr);
-    let v = fe_mul(u1, i);
-    let x3 = fe_sub(fe_sub(fe_sqr(r), j), fe_dbl(v));
-    let y3 = fe_sub(fe_mul(r, fe_sub(v, x3)), fe_dbl(fe_mul(s1, j)));
-    let z3 = fe_mul(
-        fe_sub(fe_sub(fe_sqr(fe_add(p.z, q.z)), z1z1), z2z2),
-        h,
-    );
+    let z3 = fe_mul(p.z, h);
+    let mut h2 = fe_sqr(h);
+    h2 = fe_neg(h2);
+    let mut h3 = fe_mul(h2, h);
+    let mut t = fe_mul(u1, h2);
+    let mut x3 = fe_sqr(i);
+    x3 = fe_add(x3, h3);
+    x3 = fe_add(x3, t);
+    x3 = fe_add(x3, t);
+    t = fe_add(t, x3);
+    let mut y3 = fe_mul(t, i);
+    h3 = fe_mul(h3, s1);
+    y3 = fe_add(y3, h3);
     Jacobian {
         x: x3,
         y: y3,
@@ -929,33 +1141,12 @@ fn jac_add(p: Jacobian, q: Jacobian) -> Jacobian {
     }
 }
 
-fn jac_add_mixed(p: Jacobian, q: Affine) -> Jacobian {
-    if jac_is_inf(p) {
-        return jac_from_affine(q);
-    }
-    let z1z1 = fe_sqr(p.z);
-    let u2 = fe_mul(q.x, z1z1);
-    let s2 = fe_mul(q.y, fe_mul(p.z, z1z1));
-    let h = fe_sub(u2, p.x);
-    let rr = fe_sub(s2, p.y);
-    if fe_is_zero(h) {
-        if fe_is_zero(rr) {
-            return jac_double(p);
-        }
-        return jac_inf();
-    }
-    let hh = fe_sqr(h);
-    let i = fe_dbl(fe_dbl(hh));
-    let j = fe_mul(h, i);
-    let r = fe_dbl(rr);
-    let v = fe_mul(p.x, i);
-    let x3 = fe_sub(fe_sub(fe_sqr(r), j), fe_dbl(v));
-    let y3 = fe_sub(fe_mul(r, fe_sub(v, x3)), fe_dbl(fe_mul(p.y, j)));
-    let z3 = fe_sub(fe_sub(fe_sqr(fe_add(p.z, h)), z1z1), hh);
-    Jacobian {
-        x: x3,
-        y: y3,
-        z: z3,
+fn affine_zinv(p: Affine, zi: Fe) -> Affine {
+    let zi2 = fe_sqr(zi);
+    let zi3 = fe_mul(zi2, zi);
+    Affine {
+        x: fe_mul(p.x, zi2),
+        y: fe_mul(p.y, zi3),
     }
 }
 
@@ -980,339 +1171,147 @@ fn affine_neg(p: Affine) -> Affine {
         y: fe_neg(p.y),
     }
 }
-#[inline(always)]
-fn affine_endo(p: Affine) -> Affine {
-    Affine {
-        x: fe_mul(p.x, FE_BETA),
-        y: p.y,
-    }
-}
-
-fn on_curve(p: Affine) -> bool {
-    if fe_gte(p.x, FE_P) || fe_gte(p.y, FE_P) {
-        return false;
-    }
-    let y2 = fe_sqr(p.y);
-    let x3 = fe_mul(fe_sqr(p.x), p.x);
-    y2 == fe_add(x3, Fe { l: [7, 0, 0, 0] })
-}
-
-fn generator() -> Affine {
-    Affine { x: FE_GX, y: FE_GY }
-}
-
-fn batch_affine8(src: [Jacobian; 8]) -> [Affine; 8] {
-    let mut prefix = [fe_one(); 8];
-    let mut acc = fe_one();
-    let mut i = 0;
-    while i < 8 {
-        prefix[i] = acc;
-        acc = fe_mul(acc, src[i].z);
-        i += 1;
-    }
-    let mut inv = fe_inv(acc);
-    let mut out = [Affine {
+fn build_pair_tables(base: Affine) -> ([Affine; 8], [Affine; 8], Fe) {
+    let aj = jac_from_affine(base);
+    let d = jac_double(aj);
+    let d_ge = Affine { x: d.x, y: d.y };
+    let c = d.z;
+    let mut pre = [Affine {
         x: fe_zero(),
         y: fe_zero(),
     }; 8];
-    i = 8;
-    while i > 0 {
-        i -= 1;
-        let zinv = fe_mul(inv, prefix[i]);
-        inv = fe_mul(inv, src[i].z);
-        let z2 = fe_sqr(zinv);
-        let z3 = fe_mul(z2, zinv);
-        out[i] = Affine {
-            x: fe_mul(src[i].x, z2),
-            y: fe_mul(src[i].y, z3),
-        };
-    }
-    out
-}
-
-fn odd_jacobians(base: Affine) -> [Jacobian; 8] {
-    let mut jac = [jac_from_affine(base); 8];
-    let two = jac_double(jac[0]);
+    pre[0] = affine_zinv(base, c);
+    let mut ai = Jacobian {
+        x: pre[0].x,
+        y: pre[0].y,
+        z: aj.z,
+    };
+    let mut zr = [fe_one(); 8];
+    zr[0] = c;
     let mut i = 1;
-    while i < 8 {
-        jac[i] = jac_add(jac[i - 1], two);
+    while i < A_TABLE_SIZE {
+        let (next, h) = jac_add_mixed_h(ai, d_ge);
+        ai = next;
+        zr[i] = h;
+        pre[i] = Affine { x: ai.x, y: ai.y };
         i += 1;
     }
-    jac
-}
-
-fn batch_affine16(src: [Jacobian; 16]) -> [Affine; 16] {
-    let mut prefix = [fe_one(); 16];
-    let mut acc = fe_one();
-    let mut i = 0;
-    while i < 16 {
-        prefix[i] = acc;
-        if !fe_is_zero(src[i].z) {
-            acc = fe_mul(acc, src[i].z);
-        }
-        i += 1;
-    }
-    let mut inv = fe_inv(acc);
-    let mut out = [Affine {
-        x: fe_zero(),
-        y: fe_zero(),
-    }; 16];
-    i = 16;
+    let global_z = fe_mul(ai.z, c);
+    let last = A_TABLE_SIZE - 1;
+    let mut zs = zr[last];
+    i = last;
     while i > 0 {
+        if i != last {
+            zs = fe_mul(zs, zr[i]);
+        }
         i -= 1;
-        if fe_is_zero(src[i].z) {
-            continue;
-        }
-        let zinv = fe_mul(inv, prefix[i]);
-        inv = fe_mul(inv, src[i].z);
-        let z2 = fe_sqr(zinv);
-        let z3 = fe_mul(z2, zinv);
-        out[i] = Affine {
-            x: fe_mul(src[i].x, z2),
-            y: fe_mul(src[i].y, z3),
-        };
+        pre[i] = affine_zinv(pre[i], zs);
     }
-    out
-}
-
-fn build_pair_tables(base: Affine) -> ([Affine; 8], [Affine; 8]) {
-    let left = odd_jacobians(base);
-    let right = odd_jacobians(affine_endo(base));
-    let mut all = [jac_inf(); 16];
-    let mut i = 0;
-    while i < 8 {
-        all[i] = left[i];
-        all[i + 8] = right[i];
-        i += 1;
-    }
-    let aff = batch_affine16(all);
-    let mut a = [aff[0]; 8];
-    let mut b = [aff[8]; 8];
+    let mut pe = pre;
     i = 0;
-    while i < 8 {
-        a[i] = aff[i];
-        b[i] = aff[i + 8];
-        i += 1;
-    }
-    (a, b)
-}
-
-fn build_odd_table(base: Affine) -> [Affine; 8] {
-    batch_affine8(odd_jacobians(base))
-}
-
-fn batch_affine_n(src: &[Jacobian], out: &mut [Affine]) {
-    let n = src.len();
-    let mut prefix = [fe_one(); 32];
-    let mut acc = fe_one();
-    let mut i = 0;
-    while i < n {
-        prefix[i] = acc;
-        if !fe_is_zero(src[i].z) {
-            acc = fe_mul(acc, src[i].z);
-        }
-        i += 1;
-    }
-    let mut inv = fe_inv(acc);
-    i = n;
-    while i > 0 {
-        i -= 1;
-        if fe_is_zero(src[i].z) {
-            out[i] = Affine {
-                x: fe_zero(),
-                y: fe_zero(),
-            };
-            continue;
-        }
-        let zinv = fe_mul(inv, prefix[i]);
-        inv = fe_mul(inv, src[i].z);
-        let z2 = fe_sqr(zinv);
-        let z3 = fe_mul(z2, zinv);
-        out[i] = Affine {
-            x: fe_mul(src[i].x, z2),
-            y: fe_mul(src[i].y, z3),
+    while i < A_TABLE_SIZE {
+        pe[i] = Affine {
+            x: fe_mul(pre[i].x, FE_BETA),
+            y: pre[i].y,
         };
-    }
-}
-
-fn mult_jacobians(base: Affine) -> [Jacobian; 16] {
-    let mut jac = [jac_inf(); 16];
-    jac[1] = jac_from_affine(base);
-    let mut i = 2;
-    while i < 16 {
-        jac[i] = jac_add_mixed(jac[i - 1], base);
         i += 1;
     }
-    jac
+    (pre, pe, global_z)
 }
 
-fn build_mult_table(base: Affine) -> [Affine; 16] {
-    let jac = mult_jacobians(base);
-    let mut out = [Affine {
-        x: fe_zero(),
-        y: fe_zero(),
-    }; 16];
-    batch_affine_n(&jac, &mut out);
-    out
-}
-
-fn build_pair_mult_tables(base: Affine) -> ([Affine; 16], [Affine; 16]) {
-    let left = mult_jacobians(base);
-    let right = mult_jacobians(affine_endo(base));
-    let mut all = [jac_inf(); 32];
-    let mut i = 0;
-    while i < 16 {
-        all[i] = left[i];
-        all[i + 16] = right[i];
-        i += 1;
-    }
-    let mut aff = [Affine {
-        x: fe_zero(),
-        y: fe_zero(),
-    }; 32];
-    batch_affine_n(&all, &mut aff);
-    let mut a = [aff[0]; 16];
-    let mut b = [aff[16]; 16];
-    i = 0;
-    while i < 16 {
-        a[i] = aff[i];
-        b[i] = aff[i + 16];
-        i += 1;
-    }
-    (a, b)
-}
-
-fn window4(k: Sc, index: usize) -> usize {
-    let limb = index / 16;
-    if limb >= 4 {
+fn sc_get_bits(k: Sc, bit: u32, count: u32) -> u32 {
+    if bit >= 256 || count == 0 {
         return 0;
     }
-    ((k.l[limb] >> ((index % 16) * 4)) & 15) as usize
+    let limb = (bit / 64) as usize;
+    let off = bit % 64;
+    let mut v = k.l[limb] >> off;
+    if off + count > 64 && limb + 1 < 4 {
+        v |= k.l[limb + 1] << (64 - off);
+    }
+    let mask = if count >= 32 {
+        0xffff_ffffu32
+    } else {
+        (1u32 << count) - 1
+    };
+    (v as u32) & mask
 }
 
-fn lookup_mult(table: &[Affine; 16], digit: usize, neg: bool) -> Affine {
-    let p = table[digit];
-    if neg {
+#[inline(always)]
+fn wnaf_w(k: Sc, w: u32, out: &mut [i32; 130]) -> usize {
+    let mut i = 0usize;
+    while i < 130 {
+        out[i] = 0;
+        i += 1;
+    }
+    let mut carry = 0i32;
+    let mut bit = 0u32;
+    let mut last = 0usize;
+    while bit < 129 {
+        let cur = sc_get_bits(k, bit, 1) as i32;
+        if cur == carry {
+            bit += 1;
+            continue;
+        }
+        let mut now = w;
+        if now > 129 - bit {
+            now = 129 - bit;
+        }
+        let mut word = sc_get_bits(k, bit, now) as i32 + carry;
+        carry = (word >> (w - 1)) & 1;
+        word -= carry << w;
+        out[bit as usize] = word;
+        last = bit as usize;
+        bit += now;
+    }
+    last + 1
+}
+
+fn split_128(k: Sc) -> (Sc, Sc) {
+    (
+        Sc {
+            l: [k.l[0], k.l[1], 0, 0],
+        },
+        Sc {
+            l: [k.l[2], k.l[3], 0, 0],
+        },
+    )
+}
+
+#[inline(always)]
+fn affine_from_limbs(l: [u64; 8]) -> Affine {
+    Affine {
+        x: Fe {
+            l: [l[0], l[1], l[2], l[3]],
+        },
+        y: Fe {
+            l: [l[4], l[5], l[6], l[7]],
+        },
+    }
+}
+
+#[inline(always)]
+fn lookup_pre_g(digit: i32) -> Affine {
+    let mag = if digit < 0 { -digit } else { digit };
+    let idx = (((mag - 1) / 2) as usize) & 8191;
+    let p = affine_from_limbs(PRE_G[idx]);
+    if digit < 0 {
         affine_neg(p)
     } else {
         p
     }
 }
 
-fn tables() -> &'static Tables {
-    TABLES.get_or_init(|| {
-        let g = generator();
-        Tables {
-            g: build_odd_table(g),
-            ge: build_odd_table(affine_endo(g)),
-        }
-    })
-}
-
 #[inline(always)]
-fn wnaf(k: Sc, out: &mut [i32; 192]) -> usize {
-    let mut len = 0usize;
-    let mut cur = k;
-    while !sc_is_zero(cur) && len < 192 {
-        let mut digit = 0i32;
-        if cur.l[0] & 1 == 1 {
-            let mut d = (cur.l[0] & 31) as i32;
-            if d >= 16 {
-                d -= 32;
-            }
-            digit = d;
-            if d > 0 {
-                cur = sc_sub_u64(cur, d as u64);
-            } else {
-                cur = sc_add_u64(cur, (-d) as u64);
-            }
-        }
-        out[len] = digit;
-        len += 1;
-        cur = sc_shr1(cur);
+fn lookup_pre_g128(digit: i32) -> Affine {
+    let mag = if digit < 0 { -digit } else { digit };
+    let idx = (((mag - 1) / 2) as usize) & 8191;
+    let p = affine_from_limbs(PRE_G128[idx]);
+    if digit < 0 {
+        affine_neg(p)
+    } else {
+        p
     }
-    len
-}
-
-fn mul_u128_sc(coeff: [u64; 2], k: Sc) -> [u64; 6] {
-    let mut out = [0u64; 6];
-    let mut i = 0;
-    while i < 2 {
-        let mut carry = 0u128;
-        let mut j = 0;
-        while j < 4 {
-            let idx = i + j;
-            let sum = (coeff[i] as u128) * (k.l[j] as u128) + (out[idx] as u128) + carry;
-            out[idx] = sum as u64;
-            carry = sum >> 64;
-            j += 1;
-        }
-        let mut idx = i + 4;
-        while carry != 0 && idx < 6 {
-            let sum = (out[idx] as u128) + carry;
-            out[idx] = sum as u64;
-            carry = sum >> 64;
-            idx += 1;
-        }
-        i += 1;
-    }
-    out
-}
-
-fn wide_gte_n(rem: [u64; 5]) -> bool {
-    if rem[4] != 0 {
-        return true;
-    }
-    sc_gte(Sc { l: [rem[0], rem[1], rem[2], rem[3]] }, SC_N)
-}
-
-fn div_wide_by_n(prod: [u64; 6]) -> (Sc, Sc) {
-    let mut rem = [0u64; 5];
-    let mut quot = [0u64; 4];
-    let mut bit = 384;
-    while bit > 0 {
-        bit -= 1;
-        // rem <<= 1
-        rem[4] = (rem[4] << 1) | (rem[3] >> 63);
-        rem[3] = (rem[3] << 1) | (rem[2] >> 63);
-        rem[2] = (rem[2] << 1) | (rem[1] >> 63);
-        rem[1] = (rem[1] << 1) | (rem[0] >> 63);
-        rem[0] <<= 1;
-        let limb = bit / 64;
-        let off = bit % 64;
-        if limb < 6 && ((prod[limb] >> off) & 1) == 1 {
-            rem[0] |= 1;
-        }
-        if wide_gte_n(rem) {
-            let (d, borrow) = sub4([rem[0], rem[1], rem[2], rem[3]], SC_N.l);
-            rem[0] = d[0];
-            rem[1] = d[1];
-            rem[2] = d[2];
-            rem[3] = d[3];
-            if borrow != 0 {
-                rem[4] = rem[4].wrapping_sub(1);
-            }
-            if bit < 256 {
-                quot[bit / 64] |= 1u64 << (bit % 64);
-            }
-        }
-    }
-    (
-        Sc { l: quot },
-        Sc {
-            l: [rem[0], rem[1], rem[2], rem[3]],
-        },
-    )
-}
-
-fn round_div_n(prod: [u64; 6]) -> Sc {
-    let (mut q, r) = div_wide_by_n(prod);
-    // round if 2*r >= n
-    let (twice, carry) = add4(r.l, r.l);
-    if carry != 0 || sc_gte(Sc { l: twice }, SC_N) {
-        q = sc_add_u64(q, 1);
-    }
-    q
 }
 
 fn mul_small_sc(a: Sc, coeff: [u64; 3]) -> [u64; 7] {
@@ -1481,9 +1480,9 @@ fn apply_sign(digit: i32, neg: bool) -> i32 {
 }
 
 #[inline(always)]
-fn lookup_odd(table: &[Affine; 8], digit: i32) -> Affine {
+fn lookup_odd(table: &[Affine], digit: i32) -> Affine {
     let mag = if digit < 0 { -digit } else { digit };
-    let idx = ((mag - 1) / 2) as usize;
+    let idx = (((mag - 1) / 2) as usize) & (A_TABLE_SIZE - 1);
     let p = table[idx];
     if digit < 0 {
         affine_neg(p)
@@ -1497,30 +1496,36 @@ fn mul_g(k: Sc) -> Jacobian {
     if sc_is_zero(k) {
         return jac_inf();
     }
-    let (k1, k2) = glv_split(k);
-    let tab = tables();
-    let mut n1 = [0i32; 192];
-    let mut n2 = [0i32; 192];
-    let l1 = wnaf(k1.mag, &mut n1);
-    let l2 = wnaf(k2.mag, &mut n2);
+    let (k1, k2) = split_128(k);
+    let mut n1 = [0i32; 130];
+    let mut n2 = [0i32; 130];
+    let l1 = wnaf_w(k1, WINDOW_G, &mut n1);
+    let l2 = wnaf_w(k2, WINDOW_G, &mut n2);
     let mut len = l1;
     if l2 > len {
         len = l2;
     }
+    mul_g_loop(&n1, &n2, len)
+}
+
+fn mul_g_loop(n1: &[i32; 130], n2: &[i32; 130], len: usize) -> Jacobian {
     let mut r = jac_inf();
     let mut i = len;
+    if i > 129 {
+        i = 129;
+    }
     while i > 0 {
         i -= 1;
         if !jac_is_inf(r) {
             r = jac_double(r);
         }
-        let d1 = apply_sign(n1[i], k1.neg);
+        let d1 = n1[i];
         if d1 != 0 {
-            r = jac_add_mixed(r, lookup_odd(&tab.g, d1));
+            r = jac_add_mixed(r, lookup_pre_g(d1));
         }
-        let d2 = apply_sign(n2[i], k2.neg);
+        let d2 = n2[i];
         if d2 != 0 {
-            r = jac_add_mixed(r, lookup_odd(&tab.ge, d2));
+            r = jac_add_mixed(r, lookup_pre_g128(d2));
         }
     }
     r
@@ -1529,18 +1534,17 @@ fn mul_g(k: Sc) -> Jacobian {
 #[inline(always)]
 fn mul_shamir(k1: Sc, p: Affine, k2: Sc) -> Jacobian {
     // k1*G + k2*P
-    let (a1, a2) = glv_split(k1);
+    let (a1, a2) = split_128(k1);
     let (b1, b2) = glv_split(k2);
-    let tab = tables();
-    let (p_tab, pe_tab) = build_pair_tables(p);
-    let mut na1 = [0i32; 192];
-    let mut na2 = [0i32; 192];
-    let mut nb1 = [0i32; 192];
-    let mut nb2 = [0i32; 192];
-    let la1 = wnaf(a1.mag, &mut na1);
-    let la2 = wnaf(a2.mag, &mut na2);
-    let lb1 = wnaf(b1.mag, &mut nb1);
-    let lb2 = wnaf(b2.mag, &mut nb2);
+    let (p_tab, pe_tab, global_z) = build_pair_tables(p);
+    let mut na1 = [0i32; 130];
+    let mut na2 = [0i32; 130];
+    let mut nb1 = [0i32; 130];
+    let mut nb2 = [0i32; 130];
+    let la1 = wnaf_w(a1, WINDOW_G, &mut na1);
+    let la2 = wnaf_w(a2, WINDOW_G, &mut na2);
+    let lb1 = wnaf_w(b1.mag, WINDOW_A, &mut nb1);
+    let lb2 = wnaf_w(b2.mag, WINDOW_A, &mut nb2);
     let mut len = la1;
     if la2 > len {
         len = la2;
@@ -1551,28 +1555,50 @@ fn mul_shamir(k1: Sc, p: Affine, k2: Sc) -> Jacobian {
     if lb2 > len {
         len = lb2;
     }
+    let mut r = shamir_loop(&na1, &na2, &nb1, &nb2, len, &p_tab, &pe_tab, b1.neg, b2.neg, global_z);
+    if !jac_is_inf(r) {
+        r.z = fe_mul(r.z, global_z);
+    }
+    r
+}
+
+fn shamir_loop(
+    na1: &[i32; 130],
+    na2: &[i32; 130],
+    nb1: &[i32; 130],
+    nb2: &[i32; 130],
+    len: usize,
+    p_tab: &[Affine; 8],
+    pe_tab: &[Affine; 8],
+    neg1: bool,
+    neg2: bool,
+    global_z: Fe,
+) -> Jacobian {
     let mut r = jac_inf();
     let mut i = len;
+    if i > 129 {
+        i = 129;
+    }
     while i > 0 {
         i -= 1;
         if !jac_is_inf(r) {
             r = jac_double(r);
         }
-        let d = apply_sign(na1[i], a1.neg);
+        let d = na1[i];
         if d != 0 {
-            r = jac_add_mixed(r, lookup_odd(&tab.g, d));
+            r = jac_add_zinv(r, lookup_pre_g(d), global_z);
         }
-        let d = apply_sign(na2[i], a2.neg);
+        let d = na2[i];
         if d != 0 {
-            r = jac_add_mixed(r, lookup_odd(&tab.ge, d));
+            r = jac_add_zinv(r, lookup_pre_g128(d), global_z);
         }
-        let d = apply_sign(nb1[i], b1.neg);
+        let d = apply_sign(nb1[i], neg1);
         if d != 0 {
-            r = jac_add_mixed(r, lookup_odd(&p_tab, d));
+            r = jac_add_mixed(r, lookup_odd(p_tab, d));
         }
-        let d = apply_sign(nb2[i], b2.neg);
+        let d = apply_sign(nb2[i], neg2);
         if d != 0 {
-            r = jac_add_mixed(r, lookup_odd(&pe_tab, d));
+            r = jac_add_mixed(r, lookup_odd(pe_tab, d));
         }
     }
     r
@@ -1598,12 +1624,7 @@ fn lift_x(x: Fe, odd: bool) -> Option<Affine> {
     if fe_odd(y) != odd {
         y = fe_neg(y);
     }
-    let p = Affine { x, y };
-    if on_curve(p) {
-        Some(p)
-    } else {
-        None
-    }
+    Some(Affine { x, y })
 }
 
 fn x_from_r(r: Sc, recid: u8) -> Option<Fe> {
@@ -1643,7 +1664,7 @@ fn address_of(p: Affine) -> [u8; 20] {
     addr
 }
 
-pub fn ecrecover(msg: &[u8; 32], recid: u8, r: U256, s: U256) -> Option<[u8; 20]> {
+fn recover_jac(msg: &[u8; 32], recid: u8, r: U256, s: U256) -> Option<Jacobian> {
     if r.is_zero() || s.is_zero() {
         return None;
     }
@@ -1658,8 +1679,83 @@ pub fn ecrecover(msg: &[u8; 32], recid: u8, r: U256, s: U256) -> Option<[u8; 20]
     let r_inv = sc_inv(rs);
     let u1 = sc_mul(sc_neg(e), r_inv);
     let u2 = sc_mul(ss, r_inv);
-    let q = jac_to_affine(mul_shamir(u1, point, u2))?;
+    let q = mul_shamir(u1, point, u2);
+    if jac_is_inf(q) {
+        None
+    } else {
+        Some(q)
+    }
+}
+
+pub fn ecrecover(msg: &[u8; 32], recid: u8, r: U256, s: U256) -> Option<[u8; 20]> {
+    let q = jac_to_affine(recover_jac(msg, recid, r, s)?)?;
     Some(address_of(q))
+}
+
+fn recid_from_v(v: u64) -> u8 {
+    if v >= 35 {
+        ((v - 35) % 2) as u8
+    } else if v >= 27 {
+        (v - 27) as u8
+    } else {
+        v as u8
+    }
+}
+
+pub fn recover_addresses_batch(items: &[([u8; 32], u64, U256, U256)]) -> Vec<Option<[u8; 20]>> {
+    let n = items.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        out.push(None);
+        i += 1;
+    }
+    if n == 0 {
+        return out;
+    }
+    if n == 1 {
+        let (msg, v, r, s) = items[0];
+        out[0] = ecrecover(&msg, recid_from_v(v), r, s);
+        return out;
+    }
+    let mut jacs = Vec::with_capacity(n);
+    let mut map = Vec::with_capacity(n);
+    i = 0;
+    while i < n {
+        let (msg, v, r, s) = items[i];
+        if let Some(q) = recover_jac(&msg, recid_from_v(v), r, s) {
+            jacs.push(q);
+            map.push(i);
+        }
+        i += 1;
+    }
+    let m = jacs.len();
+    if m == 0 {
+        return out;
+    }
+    let mut prefix = Vec::with_capacity(m);
+    let mut acc = fe_one();
+    i = 0;
+    while i < m {
+        prefix.push(acc);
+        acc = fe_mul(acc, jacs[i].z);
+        i += 1;
+    }
+    let mut inv = fe_inv(acc);
+    i = m;
+    while i > 0 {
+        i -= 1;
+        let zinv = fe_mul(inv, prefix[i]);
+        inv = fe_mul(inv, jacs[i].z);
+        let z2 = fe_sqr(zinv);
+        let z3 = fe_mul(z2, zinv);
+        let aff = Affine {
+            x: fe_mul(jacs[i].x, z2),
+            y: fe_mul(jacs[i].y, z3),
+        };
+        out[map[i]] = Some(address_of(aff));
+    }
+    out
 }
 
 pub fn public_key(secret: U256) -> Option<([u8; 32], [u8; 32])> {
@@ -1735,13 +1831,14 @@ pub fn sign(msg: &[u8; 32], secret: U256) -> (u8, U256, U256) {
 
 
 
+pub fn half_n() -> U256 {
+    U256::from_be_bytes(&[
+        0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68, 0x1b,
+        0x20, 0xa0,
+    ])
+}
+
 pub fn recover_address(msg: &[u8; 32], v: u64, r: U256, s: U256) -> Option<[u8; 20]> {
-    let recid = if v >= 35 {
-        ((v - 35) % 2) as u8
-    } else if v >= 27 {
-        (v - 27) as u8
-    } else {
-        v as u8
-    };
-    ecrecover(msg, recid, r, s)
+    ecrecover(msg, recid_from_v(v), r, s)
 }

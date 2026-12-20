@@ -31,6 +31,8 @@ GETH_EVM = os.environ.get(
 )
 WORKLOADS = ROOT / "bench" / "workloads.json"
 BLOCK = ROOT / "bench" / "block.json"
+BLOCK_LARGE = ROOT / "bench" / "block-large.json"
+BLOCK_AMSTERDAM = ROOT / "bench" / "block-amsterdam.json"
 
 
 def run(cmd, timeout=300, cwd=None, env=None):
@@ -171,7 +173,13 @@ def main():
         "runs": {},
         "gas_match": {},
         "root_match": {},
-        "notes": [],
+        "notes": [
+            "Geth bench is built against go-ethereum v1.17.11.",
+            "revm bench is built against revm 43.0.3.",
+            "Cancun workload comparisons stay on the Cancun fork.",
+            "Feature benches and the Amsterdam block bench use Amsterdam rules.",
+            "Single-threaded timings are the comparison baseline.",
+        ],
     }
     for label, path in (
         ("rattle-eth", RATTLE_ETH),
@@ -196,6 +204,15 @@ def main():
         report["runs"]["rattle-eth-block"] = measure(
             [RATTLE_ETH, "bench", "block", "20"], cwd=str(ROOT)
         )
+        report["runs"]["rattle-eth-block-large"] = measure(
+            [RATTLE_ETH, "bench", "block-large", "20"], cwd=str(ROOT)
+        )
+        report["runs"]["rattle-eth-features"] = measure(
+            [RATTLE_ETH, "bench", "features"], cwd=str(ROOT)
+        )
+        report["runs"]["rattle-eth-block-amsterdam"] = measure(
+            [RATTLE_ETH, "bench", "block-amsterdam", "20"], cwd=str(ROOT)
+        )
         report["runs"]["rattle-eth-rss_kb"] = rss_kb(
             [RATTLE_ETH, "bench", "workloads"], cwd=str(ROOT)
         )
@@ -204,6 +221,13 @@ def main():
     if Path(GETH_BENCH).exists():
         report["runs"]["geth"] = measure([GETH_BENCH, str(WORKLOADS)])
         report["runs"]["geth-block"] = measure([GETH_BENCH, "block", str(BLOCK), "20"])
+        report["runs"]["geth-block-large"] = measure(
+            [GETH_BENCH, "block", str(BLOCK_LARGE), "20"]
+        )
+        report["runs"]["geth-features"] = measure([GETH_BENCH, "features"], cwd=str(ROOT))
+        report["runs"]["geth-block-amsterdam"] = measure(
+            [GETH_BENCH, "block-amsterdam", str(BLOCK_AMSTERDAM), "20"], cwd=str(ROOT)
+        )
         report["runs"]["geth-rss_kb"] = rss_kb([GETH_BENCH, str(WORKLOADS)])
         report["runs"]["geth-startup_ns"] = startup_ns([GETH_BENCH, "noop"])
 
@@ -211,6 +235,17 @@ def main():
         report["runs"]["revm"] = measure([REVM_BENCH, str(WORKLOADS)], env=revm_env)
         report["runs"]["revm-block"] = measure(
             [REVM_BENCH, "block", str(BLOCK), "20"], env=revm_env
+        )
+        report["runs"]["revm-block-large"] = measure(
+            [REVM_BENCH, "block", str(BLOCK_LARGE), "20"], env=revm_env
+        )
+        report["runs"]["revm-features"] = measure(
+            [REVM_BENCH, "features"], cwd=str(ROOT), env=revm_env
+        )
+        report["runs"]["revm-block-amsterdam"] = measure(
+            [REVM_BENCH, "block-amsterdam", str(BLOCK_AMSTERDAM), "20"],
+            cwd=str(ROOT),
+            env=revm_env,
         )
         report["runs"]["revm-rss_kb"] = rss_kb([REVM_BENCH, str(WORKLOADS)], env=revm_env)
         report["runs"]["revm-startup_ns"] = startup_ns([REVM_BENCH, "noop"], env=revm_env)
@@ -224,9 +259,24 @@ def main():
                 out.update(more)
         return out
 
-    rattle = merged("rattle-eth", ["rattle-eth-primitives", "rattle-eth-block"])
-    geth = merged("geth", ["geth-block"])
-    revm = merged("revm", ["revm-block"])
+    rattle = merged(
+        "rattle-eth",
+        [
+            "rattle-eth-primitives",
+            "rattle-eth-block",
+            "rattle-eth-block-large",
+            "rattle-eth-features",
+            "rattle-eth-block-amsterdam",
+        ],
+    )
+    geth = merged(
+        "geth",
+        ["geth-block", "geth-block-large", "geth-features", "geth-block-amsterdam"],
+    )
+    revm = merged(
+        "revm",
+        ["revm-block", "revm-block-large", "revm-features", "revm-block-amsterdam"],
+    )
     if isinstance(rattle, dict) and isinstance(geth, dict) and isinstance(revm, dict):
         for name in sorted(set(rattle) & set(geth) & set(revm)):
             if not isinstance(rattle.get(name), dict):

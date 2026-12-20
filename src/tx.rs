@@ -9,6 +9,17 @@ pub enum TxType {
     AccessList,
     FeeMarket,
     Blob,
+    SetCode,
+}
+
+#[derive(Clone)]
+pub struct Authorization {
+    pub chain_id: U256,
+    pub address: [u8; 20],
+    pub nonce: u64,
+    pub y_parity: u64,
+    pub r: U256,
+    pub s: U256,
 }
 
 #[derive(Clone)]
@@ -32,6 +43,7 @@ pub struct Transaction {
     pub access_list: Vec<AccessListItem>,
     pub max_fee_per_blob_gas: U256,
     pub blob_hashes: Vec<[u8; 32]>,
+    pub authorizations: Vec<Authorization>,
     pub v: u64,
     pub r: U256,
     pub s: U256,
@@ -48,6 +60,7 @@ impl Transaction {
                 0x01 => (TxType::AccessList, &raw[1..]),
                 0x02 => (TxType::FeeMarket, &raw[1..]),
                 0x03 => (TxType::Blob, &raw[1..]),
+                0x04 => (TxType::SetCode, &raw[1..]),
                 other => return Err(format!("unsupported tx type {other}")),
             };
             let item = rlp::decode(payload)?;
@@ -144,13 +157,29 @@ impl Transaction {
                 ])));
                 out
             }
+            TxType::SetCode => {
+                let mut out = vec![0x04];
+                out.extend_from_slice(&rlp::encode(&Rlp::List(vec![
+                    Rlp::from_u64(self.chain_id.unwrap_or(0)),
+                    Rlp::from_u64(self.nonce),
+                    Rlp::from_u256(self.max_priority_fee),
+                    Rlp::from_u256(self.max_fee),
+                    Rlp::from_u64(self.gas_limit),
+                    encode_to(self.to),
+                    Rlp::from_u256(self.value),
+                    Rlp::Bytes(self.data.clone()),
+                    encode_access_list(&self.access_list),
+                    encode_authorizations(&self.authorizations),
+                ])));
+                out
+            }
         }
     }
 
     pub fn effective_gas_price(&self, base_fee: U256) -> Result<U256, String> {
         match self.tx_type {
             TxType::Legacy | TxType::AccessList => Ok(self.gas_price),
-            TxType::FeeMarket | TxType::Blob => {
+            TxType::FeeMarket | TxType::Blob | TxType::SetCode => {
                 if self.max_fee.lt(base_fee) {
                     return Err(String::from("max fee below base fee"));
                 }
@@ -168,9 +197,49 @@ impl Transaction {
     pub fn max_fee_for_balance(&self) -> U256 {
         match self.tx_type {
             TxType::Legacy | TxType::AccessList => self.gas_price,
-            TxType::FeeMarket | TxType::Blob => self.max_fee,
+            TxType::FeeMarket | TxType::Blob | TxType::SetCode => self.max_fee,
         }
     }
+}
+
+fn encode_authorizations(list: &[Authorization]) -> Rlp {
+    let mut items = Vec::new();
+    for auth in list {
+        items.push(Rlp::List(vec![
+            Rlp::from_u256(auth.chain_id),
+            Rlp::Bytes(auth.address.to_vec()),
+            Rlp::from_u64(auth.nonce),
+            Rlp::from_u64(auth.y_parity),
+            Rlp::from_u256(auth.r),
+            Rlp::from_u256(auth.s),
+        ]));
+    }
+    Rlp::List(items)
+}
+
+fn parse_authorizations(item: &Rlp) -> Result<Vec<Authorization>, String> {
+    let mut out = Vec::new();
+    for entry in item.as_list()? {
+        let f = entry.as_list()?;
+        if f.len() != 6 {
+            return Err(String::from("authorization needs 6 fields"));
+        }
+        let addr_bytes = f[1].as_bytes()?;
+        if addr_bytes.len() != 20 {
+            return Err(String::from("bad authorization address"));
+        }
+        let mut address = [0u8; 20];
+        address.copy_from_slice(addr_bytes);
+        out.push(Authorization {
+            chain_id: f[0].to_u256()?,
+            address,
+            nonce: f[2].to_u64()?,
+            y_parity: f[3].to_u64()?,
+            r: f[4].to_u256()?,
+            s: f[5].to_u256()?,
+        });
+    }
+    Ok(out)
 }
 
 fn encode_to(to: Option<[u8; 20]>) -> Rlp {
@@ -261,6 +330,7 @@ fn decode_legacy(item: &Rlp, raw: &[u8]) -> Result<Transaction, String> {
         access_list: Vec::new(),
         max_fee_per_blob_gas: U256::ZERO,
         blob_hashes: Vec::new(),
+        authorizations: Vec::new(),
         v,
         r: f[7].to_u256()?,
         s: f[8].to_u256()?,
@@ -289,6 +359,7 @@ fn decode_typed(tx_type: TxType, item: &Rlp, raw: &[u8]) -> Result<Transaction, 
                 access_list: parse_access_list(&f[7])?,
                 max_fee_per_blob_gas: U256::ZERO,
                 blob_hashes: Vec::new(),
+                authorizations: Vec::new(),
                 v: f[8].to_u64()?,
                 r: f[9].to_u256()?,
                 s: f[10].to_u256()?,
@@ -313,6 +384,7 @@ fn decode_typed(tx_type: TxType, item: &Rlp, raw: &[u8]) -> Result<Transaction, 
                 access_list: parse_access_list(&f[8])?,
                 max_fee_per_blob_gas: U256::ZERO,
                 blob_hashes: Vec::new(),
+                authorizations: Vec::new(),
                 v: f[9].to_u64()?,
                 r: f[10].to_u256()?,
                 s: f[11].to_u256()?,
@@ -347,9 +419,39 @@ fn decode_typed(tx_type: TxType, item: &Rlp, raw: &[u8]) -> Result<Transaction, 
                 access_list: parse_access_list(&f[8])?,
                 max_fee_per_blob_gas: f[9].to_u256()?,
                 blob_hashes: hashes,
+                authorizations: Vec::new(),
                 v: f[11].to_u64()?,
                 r: f[12].to_u256()?,
                 s: f[13].to_u256()?,
+                hash: keccak256(raw),
+            })
+        }
+        TxType::SetCode => {
+            if f.len() != 13 {
+                return Err(String::from("eip7702 tx needs 13 fields"));
+            }
+            let to = parse_to(&f[5])?;
+            if to.is_none() {
+                return Err(String::from("set-code transaction cannot create a contract"));
+            }
+            Ok(Transaction {
+                tx_type,
+                chain_id: Some(f[0].to_u64()?),
+                nonce: f[1].to_u64()?,
+                gas_price: U256::ZERO,
+                max_priority_fee: f[2].to_u256()?,
+                max_fee: f[3].to_u256()?,
+                gas_limit: f[4].to_u64()?,
+                to,
+                value: f[6].to_u256()?,
+                data: f[7].as_bytes()?.to_vec(),
+                access_list: parse_access_list(&f[8])?,
+                max_fee_per_blob_gas: U256::ZERO,
+                blob_hashes: Vec::new(),
+                authorizations: parse_authorizations(&f[9])?,
+                v: f[10].to_u64()?,
+                r: f[11].to_u256()?,
+                s: f[12].to_u256()?,
                 hash: keccak256(raw),
             })
         }
@@ -357,11 +459,29 @@ fn decode_typed(tx_type: TxType, item: &Rlp, raw: &[u8]) -> Result<Transaction, 
     }
 }
 
+pub struct IntrinsicGas {
+    pub regular: u64,
+    pub floor: u64,
+}
+
 pub fn intrinsic_gas(tx: &Transaction) -> u64 {
-    let mut gas = if tx.to.is_none() { 53000 } else { 21000 };
+    intrinsic_for(tx, crate::fork::Fork::Cancun, [0u8; 20]).regular
+}
+
+pub fn intrinsic_for(tx: &Transaction, fork: crate::fork::Fork, sender: [u8; 20]) -> IntrinsicGas {
+    let mut tokens = 0u64;
+    let mut zeros = 0u64;
     for &b in &tx.data {
-        gas += if b == 0 { 4 } else { 16 };
+        if b == 0 {
+            zeros += 1;
+        }
     }
+    tokens = zeros + 4 * (tx.data.len() as u64 - zeros);
+    if fork.is_amsterdam() {
+        return amsterdam_intrinsic(tx, sender, tokens);
+    }
+    let mut gas = if tx.to.is_none() { 53000 } else { 21000 };
+    gas += tokens * 4;
     if tx.to.is_none() {
         let words = (tx.data.len() as u64 + 31) / 32;
         gas += 2 * words;
@@ -370,5 +490,47 @@ pub fn intrinsic_gas(tx: &Transaction) -> u64 {
         gas += 2400;
         gas += 1900 * item.keys.len() as u64;
     }
-    gas
+    if tx.tx_type == TxType::SetCode {
+        gas += 25_000 * tx.authorizations.len() as u64;
+    }
+    let floor = if fork.at_least_prague() {
+        21_000 + tokens * 10
+    } else {
+        0
+    };
+    IntrinsicGas { regular: gas, floor }
+}
+
+fn amsterdam_intrinsic(tx: &Transaction, sender: [u8; 20], tokens: u64) -> IntrinsicGas {
+    let is_create = tx.to.is_none();
+    let self_transfer = tx.to == Some(sender);
+    let mut recipient = 0u64;
+    let mut init_code = 0u64;
+    if is_create {
+        recipient = 12_000;
+        init_code = 2 * ((tx.data.len() as u64 + 31) / 32);
+    } else if !self_transfer {
+        recipient = 3000;
+        if !tx.value.is_zero() {
+            recipient += 6000;
+        }
+    }
+    let mut access = 0u64;
+    let mut access_tokens = 0u64;
+    for item in &tx.access_list {
+        access += 2900;
+        access += 2000 * item.keys.len() as u64;
+        access_tokens += 80;
+        access_tokens += 128 * item.keys.len() as u64;
+    }
+    let access_data = access_tokens * 16;
+    let mut auth = 0u64;
+    if tx.tx_type == TxType::SetCode {
+        // 101 * 16 + 3000 + 3000 + 200
+        auth = 7_816 * tx.authorizations.len() as u64;
+    }
+    let base = 12_000 + recipient;
+    let regular = base + init_code + tokens * 4 + access + access_data + auth;
+    let floor = base + (tx.data.len() as u64) * 4 * 16 + access_data;
+    IntrinsicGas { regular, floor }
 }

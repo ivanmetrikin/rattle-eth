@@ -11,16 +11,20 @@ This is a research implementation for correctness experiments and apples-to-appl
 - RLP encode/decode, including canonical-form checks
 - Modified Merkle Patricia Trie, secure tries, ordered tries, empty-root constants
 - Account/storage state and state-root computation
-- Legacy, EIP-2930, EIP-1559, and EIP-4844 transaction decoding and sender recovery
-- Cancun-era EVM interpreter: 256-bit arithmetic, memory expansion, gas, refunds, storage, transient storage, logs, `CREATE`/`CREATE2`, `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`, `SELFDESTRUCT` (EIP-6780), `TLOAD`/`TSTORE`, `MCOPY`, `BLOBHASH`, `BLOBBASEFEE`
+- Legacy, EIP-2930, EIP-1559, EIP-4844, and EIP-7702 transaction decoding and sender recovery
+- Execution-layer rules from Cancun through Prague, Osaka, and Amsterdam (Glamsterdam)
+- Cancun EVM: 256-bit arithmetic, memory expansion, gas, refunds, storage, transient storage, logs, `CREATE`/`CREATE2`, `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`, `SELFDESTRUCT` (EIP-6780), `TLOAD`/`TSTORE`, `MCOPY`, `BLOBHASH`, `BLOBBASEFEE`
+- Prague: EIP-7702 set-code transactions, EIP-2537 BLS12-381 precompiles, EIP-2935 historical block hashes, EIP-7623 calldata floor, and execution requests
+- Osaka: `CLZ`, `P256VERIFY`, ModExp bounds and gas, the transaction gas cap, blob base-fee bounds, and the RLP block size limit
+- Amsterdam: block-level access lists, `SLOTNUM`, `SWAPN`/`DUPN`/`EXCHANGE`, transfer logs, gas accounting without refunds, contract-size and intrinsic-gas updates, and the SELFDESTRUCT burn removal
 - `BLOCKHASH` returns a supplied ancestor hash inside the 256-block window, and zero otherwise
-- Precompiles `0x01`–`0x09`: `ecrecover`, SHA-256, RIPEMD-160, identity, modexp (EIP-2565), bn256 add/mul/pairing, Blake2f
+- Precompiles `0x01`–`0x11` and `0x100`: `ecrecover`, SHA-256, RIPEMD-160, identity, modexp, bn256, Blake2f, BLS12-381, and P256VERIFY
 - Block header/receipt RLP, EIP-1559 base-fee accounting, receipts root, logs bloom
 - State transition for a block of transactions, including nonce, fee, blob, initcode, and EOA-sender checks
 - CLI for tests, primitives, EVM execution, GeneralStateTest JSON, block JSON, benchmarks, and a minimal JSON-RPC server
-- AnTT contracts on stack, gas, memory, `u64` carry, RLP, Keccak, and jumpdest helpers in `verified/`
+- AnTT contracts on stack, gas, memory, `u64` carry, RLP, Keccak, jumpdest, and Amsterdam opcode and gas bounds in `verified/`
 
-secp256k1 field arithmetic uses 4×64 limbs and Solinas reduction for `p = 2^256 - 2^32 - 977`. Scalar multiplication uses Jacobian coordinates, mixed Jacobian-affine addition, GLV decomposition, width-5 wNAF, a precomputed table of odd multiples of the generator, and Shamir's trick for `u1*G + u2*Q`.
+secp256k1 field arithmetic uses 4×64 limbs and Solinas reduction for `p = 2^256 - 2^32 - 977`. Inversion uses Bernstein-Yang safegcd. Scalar multiplication uses Jacobian coordinates, mixed Jacobian-affine addition, GLV decomposition, wNAF, a precomputed generator table, and Shamir's trick for `u1*G + u2*Q`. Block execution recovers senders with Montgomery batch inversion.
 
 Keccak-256 uses an unrolled `keccak-f[1600]` with register-resident lanes, word-aligned absorption, and short paths for 32-byte, 64-byte, and 136-byte inputs.
 
@@ -82,6 +86,8 @@ rattle-eth bench primitives
 rattle-eth bench workloads
 rattle-eth bench block 20
 rattle-eth bench block-large 20
+rattle-eth bench features
+rattle-eth bench block-amsterdam 20
 rattle-eth block-fixture bench/block.json
 rattle-eth large-block-fixture bench/block-large.json
 rattle-eth block bench/block.json
@@ -101,8 +107,14 @@ On the O3 binary, the official checks were:
 - `tests/official/invalidRLPTest.json`: 26 passed
 - `tests/official/trietest.json`, `trieanyorder.json`, and `trietest_secureTrie.json`: 5, 7, and 3 passed
 - Cancun GeneralStateTests from `ethereum/tests`: 2,642 passed, 0 failed
+- Prague state fixtures: 13,919 passed; Osaka state fixtures: 14,664 passed; Amsterdam state fixtures: 16,907 passed
+- Prague blockchain fixtures: 16,540 passed; Osaka blockchain fixtures: 17,463 passed; Amsterdam blockchain fixtures: 26,417 passed
+- State roots for the Prague, Osaka, and Amsterdam state fixtures match Geth 1.17.11
 - 8-transfer block root `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136`, matching Geth
 - 50-transfer block root `93898888d1f5c3975e0c4faa43c4fa0bb04d2816f15bc885302841c542f49355`, matching Geth
+- Amsterdam block root `08901f1801bc13c41e43f29cd13010e1765b73550d5d24c329d2d15b68296909`, matching Geth
+
+Geth 1.17.11 rejects 6 Amsterdam blockchain cases whose official access-list hash rattle-eth accepts. Those cases are listed in `BENCHMARKS.md`.
 
 `bazel build //verified` checked the AnTT contracts on the helper crate.
 
@@ -110,7 +122,7 @@ On the O3 binary, the official checks were:
 
 See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, pinned client versions, methodology, and results.
 
-On the recorded run, rattle-eth leads Geth and revm on all 7 EVM workloads. Keccak-256 is 586.93 MB/s. `ecrecover` is 17,518.59 ops/s. The 8-transfer block median is 15.209 ms, with the exact Geth state root.
+On the recorded run, rattle-eth leads Geth 1.17.11 and revm 43.0.3 on all 7 Cancun EVM workloads, the Amsterdam feature benches, Keccak-256, RLP, MPT, `ecrecover`, and the 8-transfer, 50-transfer, and Amsterdam blocks. Keccak-256 is 586.51 MB/s. `ecrecover` is 34,191.52 ops/s. The 8-transfer block median is 6.314 ms, with the exact Geth state root.
 
 ```sh
 python3 bench/run_benchmarks.py
@@ -130,6 +142,7 @@ The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` 
 - RLP short-string header and payload bounds
 - Keccak rate absorption and padding index bounds
 - jump destination validity
+- Amsterdam `DUPN` and `EXCHANGE` immediates, calldata-floor tokens, BAL item limits, and transaction gas bounds
 
 `bazel build //verified` succeeded with the stage-5 compiler. The verdict and flags are recorded in `BENCHMARKS.md`. The timed client build compiles `src/main.rs` directly, so these proved helpers are checked separately from the O3 binary.
 
@@ -138,7 +151,7 @@ The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` 
 - Precompile `0x0a` (KZG point evaluation) fails the call
 - `BLOCKHASH` returns zero unless the caller supplies ancestor hashes; there is no chain database
 - No persistent chain database or Engine API
-- secp256k1 recovery is variable-time. It is faster than k256 on this machine and slower than Geth's assembly path
+- secp256k1 recovery is variable-time. The recorded bench is 34,191.52 ops/s, ahead of Geth and short of 36,000 ops/s
 - JSON-RPC is a small subset over HTTP/1.1
 - The EVM is an interpreter
 

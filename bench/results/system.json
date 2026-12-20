@@ -1,34 +1,29 @@
 {
   "compile": {
-    "rattle_eth_dev_ns": 578777046,
-    "rattle_eth_o3_ns": 1411369139,
-    "rustc_opt3_same_sources_ns": 7564000000,
+    "rattle_eth_dev_ns": 573597433,
+    "rattle_eth_o3_ns": 1855847977,
     "go_build_geth_bench_ns": 927583352,
     "revm_bench_clean_release_ns": 14973546232,
-    "verified_proof_bazel_ns": 414135000000,
-    "notes": "Rattle times use the finished stage-5 compiler and rebuild the standard library from source. The Go time uses a warm module cache. The revm time is a clean cargo --release build. The proof time is the successful bazel build //verified after the standard-library proofs were already in the Bazel cache from the previous attempt. A later bazel build //verified in this pass completed successfully from that cache."
+    "verified_proof_bazel_ns": 873000000,
+    "notes": "Rattle times rebuild the standard library from source with the stage-5 compiler. The O3 rebuild matched the benchmarked binary sha256 b39c23b7cb19de97b4604c42fe3d1ffd72fbc80206ab4cd0926b4ff65075bd8c. The Go time is the earlier warm-cache harness build. The revm time is the earlier clean cargo --release build. bazel build //verified completed successfully; the recorded proof time is the cache-hit rebuild after touching the verified sources."
   },
   "startup_median_ns": {
-    "rattle_eth_help": 178741,
-    "geth_bench_noop": 3189987,
-    "revm_bench_noop": 534647,
-    "geth_version": 20302533,
-    "reth_version": 7832273
+    "rattle_eth_help": 189999,
+    "geth_bench_noop": 3137551,
+    "revm_bench_noop": 617997
   },
   "rss_kb": {
-    "rattle_eth_workloads": 13172,
-    "geth_bench_workloads": 22096,
-    "revm_bench_workloads": 13172,
-    "geth_version": 40756,
-    "reth_version": 44792
+    "rattle_eth_workloads": 13304,
+    "geth_bench_workloads": 17920,
+    "revm_bench_workloads": 13304
   },
   "binary_bytes": {
-    "rattle_eth_o3": 1050856,
-    "rattle_eth_dev": 1111200,
+    "rattle_eth_o3": 2704544,
+    "rattle_eth_dev": 2676904,
     "geth": 66710360,
     "reth": 135808840,
-    "geth_bench": 15589776,
-    "revm_bench": 2394736,
+    "geth_bench": 15626192,
+    "revm_bench": 2610984,
     "geth_evm_tool": 44633080
   }
 }

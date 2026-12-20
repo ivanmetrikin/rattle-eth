@@ -114,3 +114,46 @@ pub fn jumpdest_ok(dest: usize, code_len: usize, marked: bool) -> bool
 {
     marked && dest < code_len
 }
+
+#[total]
+pub fn within_cap(value: u64, cap: u64) -> bool
+    ensures { result ≡ specs.within value cap }
+{
+    value <= cap
+}
+
+#[total]
+pub fn dupn_immediate_ok(imm: u8) -> bool
+    ensures { result ≡ specs.dupn_imm imm }
+{
+    imm <= 90 || imm >= 128
+}
+
+#[total]
+pub fn exchange_immediate_ok(imm: u8) -> bool
+    ensures { result ≡ specs.exchange_imm imm }
+{
+    imm <= 81 || imm >= 128
+}
+
+#[total]
+pub fn amsterdam_floor_tokens(data_len: u64) -> Option<u64>
+    requires { specs.floor_fits data_len ≡ true }
+    ensures some { (tokens : ℕ) → result ≡ Some tokens → tokens ≡ specs.floor_tokens data_len }
+{
+    Some(data_len * 4)
+}
+
+#[total]
+pub fn bal_item_limit(gas_limit: u64) -> u64
+    ensures { result ≡ specs.bal_limit gas_limit }
+{
+    gas_limit / 2000
+}
+
+#[total]
+pub fn amsterdam_tx_gas_ok(gas: u64) -> bool
+    ensures { result ≡ specs.within gas 4294967295 }
+{
+    gas <= 4294967295
+}

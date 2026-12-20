@@ -1,3 +1,4 @@
+use crate::fork::Fork;
 use crate::keccak::keccak256;
 use crate::mpt;
 use crate::rlp::{self, Rlp};
@@ -26,8 +27,16 @@ pub struct Header {
     pub blob_gas_used: Option<u64>,
     pub excess_blob_gas: Option<u64>,
     pub parent_beacon_block_root: Option<[u8; 32]>,
+    pub requests_hash: Option<[u8; 32]>,
+    pub block_access_list_hash: Option<[u8; 32]>,
+    pub slot_number: Option<u64>,
     /// Ancestor hashes available to `BLOCKHASH`, as `(number, hash)`.
     pub block_hashes: Vec<(u64, [u8; 32])>,
+    pub fork: Fork,
+    pub chain_id: u64,
+    pub blob_max: u64,
+    pub blob_target: u64,
+    pub blob_fraction: u64,
 }
 
 #[derive(Clone)]
@@ -37,6 +46,10 @@ pub struct Receipt {
     pub cumulative_gas_used: u64,
     pub logs_bloom: [u8; 256],
     pub logs: Vec<crate::evm::Log>,
+    /// Gas counted toward the block. Amsterdam counts pre-refund execution gas.
+    pub block_gas_used: u64,
+    /// Amsterdam state gas contributed by this transaction.
+    pub state_gas_used: u64,
 }
 
 impl Header {
@@ -86,7 +99,33 @@ impl Header {
             } else {
                 None
             },
+            requests_hash: if f.len() > 20 {
+                Some(bytes32(&f[20])?)
+            } else {
+                None
+            },
+            block_access_list_hash: if f.len() > 21 {
+                Some(bytes32(&f[21])?)
+            } else {
+                None
+            },
+            slot_number: if f.len() > 22 {
+                Some(f[22].to_u64()?)
+            } else {
+                None
+            },
             block_hashes: Vec::new(),
+            fork: if f.len() > 22 {
+                Fork::Amsterdam
+            } else if f.len() > 20 {
+                Fork::Prague
+            } else {
+                Fork::Cancun
+            },
+            chain_id: 1,
+            blob_max: 6,
+            blob_target: 3,
+            blob_fraction: 3_338_477,
         })
     }
 
@@ -131,6 +170,15 @@ impl Header {
         if let Some(root) = self.parent_beacon_block_root {
             fields.push(Rlp::Bytes(root.to_vec()));
         }
+        if let Some(root) = self.requests_hash {
+            fields.push(Rlp::Bytes(root.to_vec()));
+        }
+        if let Some(root) = self.block_access_list_hash {
+            fields.push(Rlp::Bytes(root.to_vec()));
+        }
+        if let Some(slot) = self.slot_number {
+            fields.push(Rlp::from_u64(slot));
+        }
         Rlp::List(fields)
     }
 }
@@ -171,6 +219,13 @@ impl Receipt {
 }
 
 pub fn decode_block(raw: &[u8]) -> Result<(Header, Vec<Vec<u8>>), String> {
+    let (header, txs, _) = decode_block_full(raw)?;
+    Ok((header, txs))
+}
+
+pub fn decode_block_full(
+    raw: &[u8],
+) -> Result<(Header, Vec<Vec<u8>>, Vec<crate::stf::Withdrawal>), String> {
     let item = rlp::decode(raw)?;
     let f = item.as_list()?;
     if f.len() < 2 {
@@ -187,7 +242,41 @@ pub fn decode_block(raw: &[u8]) -> Result<(Header, Vec<Vec<u8>>), String> {
             Rlp::List(_) => txs.push(rlp::encode(tx)),
         }
     }
-    Ok((header, txs))
+    let mut withdrawals = Vec::new();
+    if f.len() > 3 {
+        for item in f[3].as_list()? {
+            let fields = item.as_list()?;
+            if fields.len() < 4 {
+                return Err(String::from("withdrawal needs 4 fields"));
+            }
+            let address = fields[2].as_bytes()?;
+            if address.len() != 20 {
+                return Err(String::from("withdrawal address"));
+            }
+            let mut addr = [0u8; 20];
+            addr.copy_from_slice(address);
+            withdrawals.push(crate::stf::Withdrawal {
+                index: fields[0].to_u64()?,
+                validator_index: fields[1].to_u64()?,
+                address: addr,
+                amount_gwei: fields[3].to_u64()?,
+            });
+        }
+    }
+    Ok((header, txs, withdrawals))
+}
+
+pub fn withdrawals_root(withdrawals: &[crate::stf::Withdrawal]) -> [u8; 32] {
+    let mut encoded = Vec::new();
+    for wd in withdrawals {
+        encoded.push(rlp::encode(&Rlp::List(vec![
+            Rlp::from_u64(wd.index),
+            Rlp::from_u64(wd.validator_index),
+            Rlp::Bytes(wd.address.to_vec()),
+            Rlp::from_u64(wd.amount_gwei),
+        ])));
+    }
+    mpt::ordered_trie_root(&encoded)
 }
 
 pub fn transactions_root(raw_txs: &[Vec<u8>]) -> [u8; 32] {
