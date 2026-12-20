@@ -1,14 +1,28 @@
-/bazel-*
+# Build outputs and compiler caches
 /build/
+/bazel-*
 /.rattle-cache/
 *.rti
 *.o
+*.rlib
 target/
+
+# Local dependency checkouts
 third_party/
+/repos/
+
+# Benchmark harness binaries and scratch results
+bench/geth-bench/geth-bench
+bench/kzg-geth/kzg-geth
 bench/results/*.json
 bench/results/*.txt
 !bench/results/latest.json
 !bench/results/system.json
 !bench/results/machine.txt
-bench/geth-bench/geth-bench
+!bench/results/node-benchmarks.json
+!bench/results/hoodi-payloads-140.json
+
+# Editor and OS files
 .DS_Store
+*.swp
+*~

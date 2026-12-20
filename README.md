@@ -1,45 +1,135 @@
 # rattle-eth
 
-An Ethereum execution-layer client written in [Rattle](https://github.com/anthropics/rattle), Anthropic's Rust-like, dependently typed systems language.
+An Ethereum execution client for the Amsterdam (Glamsterdam) fork, written in Anthropic's [Rattle](https://github.com/anthropics/rattle) language, with a formally verified core layer in AnTT, Rattle's specification language.
 
-This is a research implementation for correctness experiments and apples-to-apples benchmarking against Geth and Reth/revm. It can run as a Hoodi or Sepolia execution node: KZG point evaluation, a persistent chain database, JWT Engine API, core `eth_*` JSON-RPC, RLPx, the `eth/69` wire protocol, and discv4. It is not a production node. Reorgs are rejected, blob bodies are not stored for `engine_getBlobs`, and Sepolia history before the merge is not executed.
+`rattle-eth` executes blocks from Cancun through Amsterdam, serves the Engine API and the core `eth_*` JSON-RPC methods, persists the chain to disk, and peers on Hoodi and Sepolia over discv4 and RLPx `eth/69`.
 
-## What is implemented
+The benchmarks below were measured on one 4-core Intel Xeon VM against Geth 1.17.11 and Reth 2.12.1 (node benchmarks) and against Geth 1.17.11 and revm 43.0.3 (execution microbenchmarks). Methodology and raw samples are in [BENCHMARKS.md](BENCHMARKS.md).
 
-- Keccak-256, SHA-256, RIPEMD-160
-- secp256k1 ECDSA signing and public-key recovery (`ecrecover`)
-- RLP encode/decode, including canonical-form checks
-- Modified Merkle Patricia Trie, secure tries, ordered tries, empty-root constants
-- Account/storage state and state-root computation
-- Legacy, EIP-2930, EIP-1559, EIP-4844, and EIP-7702 transaction decoding and sender recovery
-- Execution-layer rules from Cancun through Prague, Osaka, and Amsterdam (Glamsterdam)
-- Cancun EVM: 256-bit arithmetic, memory expansion, gas, refunds, storage, transient storage, logs, `CREATE`/`CREATE2`, `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL`, `SELFDESTRUCT` (EIP-6780), `TLOAD`/`TSTORE`, `MCOPY`, `BLOBHASH`, `BLOBBASEFEE`
-- Prague: EIP-7702 set-code transactions, EIP-2537 BLS12-381 precompiles, EIP-2935 historical block hashes, EIP-7623 calldata floor, and execution requests
-- Osaka: `CLZ`, `P256VERIFY`, ModExp bounds and gas, the transaction gas cap, blob base-fee bounds, and the RLP block size limit
-- Amsterdam: block-level access lists, `SLOTNUM`, `SWAPN`/`DUPN`/`EXCHANGE`, transfer logs, gas accounting without refunds, contract-size and intrinsic-gas updates, and the SELFDESTRUCT burn removal
-- `BLOCKHASH` reads the canonical chain database for the 256-block ancestor window
-- Precompiles `0x01`–`0x11` and `0x100`: `ecrecover`, SHA-256, RIPEMD-160, identity, modexp, bn256, Blake2f, KZG point evaluation, BLS12-381, and P256VERIFY
-- Cancun execution applies the EIP-4788 beacon-roots system call before transactions. Prague and later also apply the EIP-2935 history-storage call
-- Block header/receipt RLP, EIP-1559 base-fee accounting, receipts root, logs bloom
-- State transition for a block of transactions, including nonce, fee, blob, initcode, and EOA-sender checks
-- CLI for tests, primitives, EVM execution, GeneralStateTest JSON, block JSON, benchmarks, and a minimal JSON-RPC server
-- AnTT contracts on stack, gas, memory, `u64` carry, RLP, Keccak, jumpdest, and Amsterdam opcode and gas bounds in `verified/`
+## Benchmarks
 
-secp256k1 field arithmetic uses 4×64 limbs and Solinas reduction for `p = 2^256 - 2^32 - 977`. Inversion uses Bernstein-Yang safegcd. Scalar multiplication uses Jacobian coordinates, mixed Jacobian-affine addition, GLV decomposition, wNAF, a precomputed generator table, and Shamir's trick for `u1*G + u2*Q`. Block execution recovers senders with Montgomery batch inversion.
+### Hoodi block import over the Engine API
 
-Keccak-256 uses an unrolled `keccak-f[1600]` with register-resident lanes, word-aligned absorption, and short paths for 32-byte, 64-byte, and 136-byte inputs.
+Real Hoodi blocks 1 to 140 (354 transactions, 611,447,841 gas), imported with `engine_newPayloadV3` and `engine_forkchoiceUpdatedV3`. Each timing covers execution, state-root verification, and the persistent commit, over HTTP/1.1 keep-alive. After every block all three clients agreed on the block hash and state root, and the state root matched the public Hoodi block. Head hash: `0x79b74e2e840791808475f4628c6e138b17f948a77b63d96998f26c9ebca530e2`.
 
-## Requirements
+| Client | Median ms/block | p95 ms/block | Total ms | Mgas/s | Peak RSS MiB |
+|---|---:|---:|---:|---:|---:|
+| **rattle-eth** | **0.977** | **9.813** | **331.462** | **1,844.70** | **41.8** |
+| Geth 1.17.11 | 1.599 | 17.613 | 550.089 | 1,111.54 | 153.8 |
+| Reth 2.12.1 | 2.817 | 17.756 | 684.935 | 892.71 | 295.4 |
 
-- x86-64 Linux with AVX2
-- A built Rattle compiler (see below)
-- Bazelisk installed as `bazel`
+### KZG point evaluation (`0x0a`)
 
-Rattle currently targets x86-64 Linux only and links musl, not glibc.
+One official valid vector, 200 calls per sample, median of 7 samples.
 
-The sources in `src/` are Rattle's Rust dialect (`.rs` files). The benchmark binary is the Rattle compiler's unproved O3 build of those sources. `rustc` can type-check the same files for development, and that build is not a Rattle measurement.
+| Implementation | Median ms | ops/s |
+|---|---:|---:|
+| **rattle-eth** | **0.212** | **4,712.8** |
+| Geth `crypto/kzg4844` 1.17.11 | 0.364 | 2,743.9 |
+| revm 43.0.3 | 1.063 | 941.1 |
 
-## Build the Rattle toolchain
+### JSON-RPC latency
+
+Median milliseconds over HTTP/1.1 keep-alive, 200 calls per method, after importing the 140 Hoodi blocks.
+
+| Method | rattle-eth | Geth 1.17.11 | Reth 2.12.1 |
+|---|---:|---:|---:|
+| `eth_blockNumber` | **0.085** | 0.164 | 0.092 |
+| `eth_getBlockByNumber` | **0.093** | 0.321 | 0.118 |
+| `eth_getBalance` | **0.085** | 0.163 | 0.122 |
+| `eth_call` | **0.088** | 0.171 | 0.132 |
+
+rattle-eth had the lowest median on all four methods.
+
+### Sync, restart, and footprint
+
+| Metric | rattle-eth | Geth 1.17.11 | Reth 2.12.1 |
+|---|---:|---:|---:|
+| RLPx `eth/69` sync of the 140-block chain from local Geth | **0.245 s** | stayed at genesis | stayed at genesis |
+| Cold restart to head | **51.8 ms** | 204.3 ms | 101.5 ms |
+| Datadir after restart | **3.145 MB** | 9.309 MB | 4.398 MB |
+| Binary size | **3,387,920 B** | 66,710,360 B | 135,808,840 B |
+| Compile time | **2.809 s** (O3) | official binary | official binary |
+
+rattle-eth downloaded headers and bodies from the local Geth node, executed every block, checked the state root, and committed to disk. Geth and Reth accepted the RLPx peer but stayed at genesis, because on a post-merge chain they advance the head through the Engine API and the harness did not run a consensus client for them. Their execution speed is therefore the Engine API import above.
+
+### Single-threaded EVM and crypto
+
+On the same machine, single-threaded rattle-eth was faster than both Geth 1.17.11 and revm 43.0.3 on all 18 recorded workloads: Keccak-256, RLP, MPT, `ecrecover`, seven Cancun EVM loops, four Amsterdam feature benches, and the 8-transfer, 50-transfer, and Amsterdam blocks. Gas totals matched, and state roots matched Geth.
+
+| Workload | rattle-eth | Geth 1.17.11 | revm 43.0.3 |
+|---|---:|---:|---:|
+| `ecrecover`, ops/s | **34,262.66** | 33,853.52 | 7,269.53 |
+| Keccak-256, MB/s | **587.49** | 477.88 | 566.98 |
+| RLP encode + decode, MB/s | **769.21** | 113.08 | n/a |
+| MPT 1,000 inserts + root, ms | **0.355** | 0.520 | n/a |
+| SSTORE loop, ms | **0.418** | 3.314 | 0.431 |
+| ERC-20-like storage, ms | **0.115** | 1.033 | 0.171 |
+| 8-transfer block, ms | **6.383** | 7.005 | 23.057 |
+| 50-transfer block, ms | **41.939** | 42.564 | 144.037 |
+| Amsterdam 8-transfer block, ms | **7.956** | 10.130 | 23.036 |
+
+Full tables for all workloads are in [BENCHMARKS.md](BENCHMARKS.md).
+
+## Correctness
+
+The O3 binary passed the checks below. Spec fixtures are from the `ethereum/execution-specs` release `tests@v21.0.3`.
+
+| Check | Result |
+|---|---|
+| Built-in `rattle-eth test` | passed |
+| Cancun GeneralStateTests | 2,642 passed |
+| Prague, Osaka, Amsterdam state fixtures | 13,919 + 14,664 + 16,907 passed |
+| Prague, Osaka, Amsterdam blockchain fixtures | 16,540 + 17,463 + 26,417 passed |
+| Spec fixture total | **108,552 passed, 0 failed** |
+| Official KZG point-evaluation vectors | **122 / 122** |
+| Cancun KZG spec fixtures | **2,969 passed** |
+| Official RLP tests (`rlptest`, `invalidRLPTest`) | 28 and 26 passed |
+| Official trie tests (`trietest`, `trieanyorder`, secure trie) | 5, 7, and 3 passed |
+| `bazel build //verified` | succeeded |
+
+State roots for the Prague, Osaka, and Amsterdam state fixtures match Geth 1.17.11. Geth 1.17.11 rejects 6 Amsterdam blockchain cases with an access-list hash mismatch that rattle-eth accepts and matches to the official fixture. Those cases are listed in [BENCHMARKS.md](BENCHMARKS.md).
+
+### Live testnets
+
+- **Hoodi.** 3 of 3 bootnodes answered discv4 pings. Bootnode `134.209.138.84:30303` completed the RLPx handshake and `eth/69` status exchange, and its head matched the public Hoodi RPC. rattle-eth then imported blocks 1 to 315 from genesis; the block 315 hash `0x55e8649f6f89cf7e101aa6bca1290fa9d9aef479b9d2311aa5a593ba269e09b8` matched the public RPC.
+- **Sepolia.** 5 of 7 bootnodes answered discv4 pings. Bootnode `138.197.51.181:30303` completed RLPx and status, and its head matched the public Sepolia RPC. Tip headers and bodies downloaded and the parent chain checked.
+- **Local peering.** Geth 1.17.11 connected to a listening rattle-eth node and reported client `rattle-eth/0.2.0` with capability `eth/69`. A second rattle-eth node synced 8 Hoodi blocks from that listener.
+
+## Architecture
+
+The client lives in `src/` as Rattle Rust-dialect sources. The timed binary is a whole-program `-O3` build of these sources.
+
+- **Incremental state root.** The account trie stays in memory between blocks. Committing a block rehashes only the accounts touched since the previous root, and storage roots are rebuilt only for those accounts.
+- **Append-only commit log.** Each imported block appends one fsynced record to `chain.wal` containing the header, body, receipts, and state delta. A cold restart replays the log and recovers the same head and state root.
+- **Zero-clone `eth_call`.** A call runs on the committed state through the EVM undo journal instead of copying the world state. The latest block JSON is served from memory. RPC and Engine API connections use HTTP/1.1 keep-alive with `TCP_NODELAY`.
+- **KZG `0x0a`.** Verification uses a shared Miller loop, precomputed line evaluations for the fixed `-G2`, and 8-bit comb tables for generator multiples. G1 subgroup checks use the BLS endomorphism. The `-O3` build emits `mulx` for Montgomery multiplication.
+- **`ecrecover`.** secp256k1 uses 4x64-bit limbs with Solinas reduction, Bernstein-Yang safegcd inversion, GLV decomposition, width-5 wNAF, a precomputed generator table, and Shamir's trick. Block execution recovers all senders with one Montgomery batch inversion.
+- **Keccak-256.** The permutation is unrolled, with short paths for the common 32-byte, 64-byte, and 136-byte inputs.
+- **Networking.** discv4 peer discovery and an RLPx listener with `eth/69`, Snappy-compressed frames, and header and body download for sync.
+
+Also implemented: RLP, the modified Merkle Patricia trie, legacy through EIP-7702 transactions, Cancun through Amsterdam execution rules including block access lists, precompiles `0x01` to `0x11` and `0x100`, the EIP-4788 and EIP-2935 system calls, and a JWT-authenticated Engine API.
+
+## Formal verification
+
+AnTT is Rattle's specification language. `bazel build //verified` checks the plain-Rattle helper crate `verified/src/lib.rt` against the contracts in `verified/specs/Lib.antt`. The contracts cover:
+
+- EVM stack push and pop bounds
+- checked gas charging and the 63/64 call-gas rule
+- memory-word rounding
+- `u64` addition, subtraction, and carry bounds
+- RLP short-string header bounds
+- Keccak absorb and padding index bounds
+- jump destination checks
+- Amsterdam bounds: `DUPN` and `EXCHANGE` immediates, calldata floor tokens, block access list item limits, and transaction gas limits
+
+The execution client in `src/*.rs` is compiled with `--unproved`. Integer overflow and bounds checks still panic at runtime, but Rattle makes no semantic guarantee for that build. The benchmarked binary is this unproved `-O3` build; the proved helpers are verified separately and are not linked into the timed client.
+
+## Build and run
+
+Requirements: x86-64 Linux with AVX2, a bootstrapped Rattle compiler, and Bazelisk installed as `bazel`. Rattle targets x86-64 Linux and links musl.
+
+Build the compiler once:
 
 ```sh
 git clone https://github.com/anthropics/rattle.git
@@ -47,131 +137,75 @@ cd rattle/antt && rustup target add x86_64-unknown-linux-musl
 cd ../rattle && ./bootstrap.sh
 ```
 
-The first bootstrap takes hours. The compiler is `rattle/build/rattle`.
+The first bootstrap takes hours. Point `RATTLE` and `RATTLE_LIBRARY` at that tree, or install it at `/opt/rattle-src/rattle`, which is the path `MODULE.bazel` expects.
 
-Point this repository at that tree. `MODULE.bazel` currently expects `/opt/rattle-src/rattle`.
-
-## Build rattle-eth
-
-The compiler used for the recorded measurements is `/opt/rattle-src/rattle/build/rattle`.
-
-Dev build:
+### Build
 
 ```sh
+# Development build
 scripts/build-rattle-eth.sh dev build/rattle-eth-dev
-```
 
-O3 whole-program build used for benchmarks:
-
-```sh
+# O3 whole-program build used for the recorded measurements
 scripts/build-rattle-eth.sh o3 build/rattle-eth
 ```
 
-Both commands are unproved builds. They compile the standard library from source and pass `--edition rattle_eth/2021`.
+The script passes `--unproved` and compiles `src/main.rs` together with the Rattle standard library.
 
-Proved helper crate, including the standard library proofs it depends on:
+### Test
+
+```sh
+# Built-in unit checks
+build/rattle-eth test
+
+# Official fixtures
+build/rattle-eth statetest <file.json>
+build/rattle-eth blocktest <file.json>
+build/rattle-eth kzg <vectors.json>
+build/rattle-eth rlptest <file.json>
+build/rattle-eth trietest <file.json> [--secure]
+```
+
+### Formal verification
 
 ```sh
 bazel build //verified
 ```
 
-`MODULE.bazel` points at `/opt/rattle-src/rattle`, and Bazel runs that tree's `build/rattle`.
-
-## CLI
+### Run a node
 
 ```sh
-rattle-eth test
-rattle-eth keccak 0x
-rattle-eth evm 600260030160005260206000f3
-rattle-eth bench primitives
-rattle-eth bench workloads
-rattle-eth bench block 20
-rattle-eth bench block-large 20
-rattle-eth bench features
-rattle-eth bench block-amsterdam 20
-rattle-eth block-fixture bench/block.json
-rattle-eth large-block-fixture bench/block-large.json
-rattle-eth block bench/block.json
-rattle-eth rpc 127.0.0.1:8545
-rattle-eth statetest tests/fixtures/example.json
-rattle-eth kzg /tmp/execution-specs/tests/cancun/eip4844_blobs/point_evaluation_vectors/go_kzg_4844_verify_kzg_proof.json
-rattle-eth genesis-check hoodi
-rattle-eth node --network hoodi --datadir /tmp/rattle-hoodi --http 127.0.0.1:8545 --authrpc 127.0.0.1:8551 --jwt /tmp/rattle-hoodi/jwt.hex --port 30303
-rattle-eth probe --network hoodi
-rattle-eth probe --network hoodi --peer HOST:30303 --pubkey HEX --datadir /tmp/rattle-probe
+build/rattle-eth genesis-check hoodi
+build/rattle-eth node --network hoodi --datadir /tmp/rattle-hoodi \
+  --http 127.0.0.1:8545 --authrpc 127.0.0.1:8551 --port 30303
+
+# Discover Hoodi peers, or sync from one peer
+build/rattle-eth probe --network hoodi
+build/rattle-eth probe --network hoodi --peer HOST:30303 --pubkey HEX --datadir /tmp/rattle-probe
 ```
 
-`--network hoodi` and `--network sepolia` load `chains/hoodi.json` and `chains/sepolia.json`. `--nodiscover` keeps the RLPx listener and turns off discv4. The Engine API requires a JWT HS256 bearer token.
+`--network sepolia` loads `chains/sepolia.json`. `--nodiscover` keeps the RLPx listener running and turns off discv4. If `--jwt PATH` is not given, the node creates `DATADIR/jwt.hex` when it is missing. The Engine API requires a JWT HS256 bearer token.
 
-## Tests
+### Reproduce the benchmarks
 
-`rattle-eth test` checks Keccak/SHA-256/RIPEMD-160 known answers, RLP vectors, the empty trie root, the Ethereum wiki trie, U256 arithmetic, a tiny EVM program, CREATE address derivation, `BLOCKHASH`, and secp256k1 recovery edges: `v=27`/`v=28`, high-s, zero `r`/`s`, an invalid curve point, sign/recover roundtrips, and the 8-transfer fixture senders.
-
-`rattle-eth statetest` loads a GeneralStateTest-style JSON object. Posts with `expectException` must be rejected, and the pre-state root must be unchanged. A small allowlist accepts Geth 1.17.11 roots for Paris fixtures whose published hashes disagree with that Geth release.
-
-On the O3 binary, the official checks were:
-
-- `tests/official/rlptest.json`: 28 passed
-- `tests/official/invalidRLPTest.json`: 26 passed
-- `tests/official/trietest.json`, `trieanyorder.json`, and `trietest_secureTrie.json`: 5, 7, and 3 passed
-- KZG point-evaluation vectors: 122 passed, 0 failed
-- Cancun GeneralStateTests from `ethereum/tests`: 2,642 passed, 0 failed
-- Prague state fixtures: 13,919 passed; Osaka state fixtures: 14,664 passed; Amsterdam state fixtures: 16,907 passed
-- Prague blockchain fixtures: 16,540 passed; Osaka blockchain fixtures: 17,463 passed; Amsterdam blockchain fixtures: 26,417 passed
-- Spec sweep total: 108,552 passed, 0 failed
-- Cancun KZG fixtures: 62 files, 2,969 passed, 0 failed
-- State roots for the Prague, Osaka, and Amsterdam state fixtures match Geth 1.17.11
-- 8-transfer block root `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136`, matching Geth
-- 50-transfer block root `93898888d1f5c3975e0c4faa43c4fa0bb04d2816f15bc885302841c542f49355`, matching Geth
-- Amsterdam block root `08901f1801bc13c41e43f29cd13010e1765b73550d5d24c329d2d15b68296909`, matching Geth
-
-Geth 1.17.11 rejects 6 Amsterdam blockchain cases whose official access-list hash rattle-eth accepts. Those cases are listed in `BENCHMARKS.md`.
-
-`bazel build //verified` checked the AnTT contracts on the helper crate.
-
-## Benchmarks
-
-See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, pinned client versions, methodology, and results.
-
-On the recorded run, rattle-eth leads Geth 1.17.11 and revm 43.0.3 on all 7 Cancun EVM workloads, the Amsterdam feature benches, Keccak-256, RLP, MPT, `ecrecover`, and the 8-transfer, 50-transfer, and Amsterdam blocks. Keccak-256 is 587.49 MB/s. `ecrecover` is 34,262.66 ops/s. The 8-transfer block median is 6.383 ms, with the exact Geth state root.
-
-On the same machine, the Hoodi blocks 1 through 140 Engine API import leads full Geth 1.17.11 and full Reth 2.12.1: 0.977 ms median, 9.813 ms p95, 331.462 ms total, and 1,844.70 Mgas/s, with every public state root matched. KZG point evaluation is 0.212 ms. JSON-RPC `eth_call`, `eth_blockNumber`, `eth_getBlockByNumber`, and `eth_getBalance` each lead both full clients.
+The comparison harnesses expect Geth 1.17.11, Reth 2.12.1, and the local revm harness in `bench/revm-bench`:
 
 ```sh
 python3 bench/run_benchmarks.py
 python3 bench/run_node_benchmarks.py
 ```
 
-The node harness imports real Hoodi blocks 1 through 140 into rattle-eth, Geth 1.17.11, and Reth 2.12.1, and checks that every client finishes on the same block hash and state root.
+## Current limitations
 
-## Formal verification
+rattle-eth is a research client for correctness checks and apples-to-apples measurement. It is not ready for production use.
 
-The execution client itself is compiled in Rattle's Rust dialect so integer overflow and bounds checks panic instead of becoming proof obligations. That dialect is still compiled by Rattle, but the binary used for benchmarks is an unproved build (`--unproved`). Rattle makes no semantic guarantee for unproved builds.
-
-The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` contracts for:
-
-- EVM stack push/pop bounds (`STACK_LIMIT = 1024`)
-- checked gas charging
-- memory-word rounding, with a `requires` bound so `bytes + 31` cannot overflow
-- the 63/64 call-gas rule
-- `u64` add, subtract, and add-with-carry bounds
-- RLP short-string header and payload bounds
-- Keccak rate absorption and padding index bounds
-- jump destination validity
-- Amsterdam `DUPN` and `EXCHANGE` immediates, calldata-floor tokens, BAL item limits, and transaction gas bounds
-
-`bazel build //verified` succeeded with the stage-5 compiler. The verdict and flags are recorded in `BENCHMARKS.md`. The timed client build compiles `src/main.rs` directly, so these proved helpers are checked separately from the O3 binary.
-
-## Gaps
-
-- Reorgs return `reorg not supported`. The node extends the current head.
-- `engine_getBlobsV1` and `engine_getBlobsV2` return null for every requested hash. Blob transactions still execute when the payload carries the blob data.
-- A live Hoodi probe imports a bounded prefix from genesis, 315 blocks on the recorded run, and separately verifies the peer tip. It does not catch up to a head millions of blocks ahead.
-- Sepolia discv4 and RLPx tip download work. Executing Sepolia from genesis stops at the first pre-merge block because difficulty and nonce are still set.
-- Two Sepolia bootnodes, `18.168.182.86` and `52.14.151.177`, did not answer discv4 ping. The other five answered.
-- Geth 1.17.11 and Reth 2.12.1 accept an RLPx peer on this post-merge chain and leave the head unchanged until the Engine API advances it. rattle-eth is the client that executes a chain downloaded over `eth/69`.
-- secp256k1 recovery is variable-time. The recorded bench is 34,262.66 ops/s, ahead of Geth and short of 36,000 ops/s.
+- The timed binary is the `--unproved -O3` whole-program build. Core bounds and primitives are proved separately in the AnTT layer, not in the client itself.
+- Chain reorgs are not supported. The node rejects a reorg and only extends the current head.
+- `engine_getBlobsV1` and `engine_getBlobsV2` return null. Blob transactions still execute when the payload carries the blob data.
 - The EVM is an interpreter.
+- secp256k1 recovery is variable-time.
+- Performance was measured on Hoodi blocks 1 to 140, not on a multi-terabyte mainnet state.
+- The live Hoodi import covered blocks 1 to 315 from genesis, plus a separate tip check. It does not catch up to a head millions of blocks ahead.
+- Sepolia peering and tip download work, but execution from Sepolia genesis stops at pre-merge block 1, where difficulty and nonce are still set.
 
 ## License
 

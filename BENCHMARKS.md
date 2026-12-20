@@ -12,7 +12,7 @@ Measured comparison of `rattle-eth` with Geth, Reth, and revm. Every kept sample
 | RAM | 16,387,308 kB `MemTotal` |
 | Date | 2026-12-20 |
 
-Full `lscpu` output is in `bench/results/machine.txt`. The Pass 3 harness and the node harness ran after the correctness suite, on an otherwise idle machine.
+Full `lscpu` output is in `bench/results/machine.txt`. The execution harness and the node harness ran after the correctness suite, on an otherwise idle machine.
 
 ## Pinned clients
 
@@ -66,7 +66,7 @@ Workloads:
 | Prague blockchain fixtures | 2,342 files, 16,540 passed |
 | Osaka blockchain fixtures | 2,349 files, 17,463 passed |
 | Amsterdam blockchain fixtures | 3,195 files, 26,417 passed |
-| Spec cases in that sweep | 108,552 passed, 0 failed |
+| Spec cases in total | 108,552 passed, 0 failed |
 | KZG point-evaluation vectors | 122 passed, 0 failed |
 | Cancun KZG fixtures in the Prague release | 62 files, 2,969 passed, 0 failed |
 | 8-transfer block state root | `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136` |
@@ -81,24 +81,9 @@ Geth 1.17.11 rejects 6 Amsterdam blockchain cases with an access-list hash misma
 - `bal_withdrawals_and_dequeues_net_balance_at_last_index.json`
 - `withdrawals_credited_before_request_system_call.json` for BuilderDeposit, BuilderExit, Consolidation, and Withdrawal
 
-## Pass 1 → Pass 2 → Pass 3
-
-Pass 1 is the first Cancun client. Pass 2 replaced the portable secp256k1 path and the Keccak permutation. Pass 3 is the Glamsterdam client. Pass 4 added the Hoodi and Sepolia node. Pass 5 is the node-speed pass measured below. Pass 1 and Pass 2 used revm 19.7.0. Pass 3 uses revm 43.0.3 so the Amsterdam comparisons are on the same fork.
-
-| Measurement | Pass 1 | Pass 2 | Pass 3 |
-|---|---:|---:|---:|
-| `ecrecover`, ops/s | 46.21 | 17,518.59 | 34,191.52 |
-| 8-transfer block, median ms | 3,463.910 | 15.209 | 6.314 |
-| 50-transfer block, median ms | not recorded | 97.164 | 41.964 |
-| Keccak-256, MB/s | 379.03 | 586.93 | 586.51 |
-| KECCAK256 EVM loop, median ms | not recorded | 1.931 | 2.006 |
-| EVM workloads led by rattle-eth vs Geth and revm | 6 / 7 | 7 / 7 vs Geth, 6 / 7 vs revm on the later revm build | 7 / 7 |
-
-Pass 2 still trailed Geth on `ecrecover` (17,518.59 vs 33,961.15 ops/s), on the 8-transfer block (15.209 vs 7.134 ms), and on the 50-transfer block (97.164 vs 42.832 ms).
-
 ## EVM throughput
 
-Median Mgas/s is execution gas divided by median wall time. These tables are the 2026-12-20 rerun of the Pass 3 harness on the Pass 5 binary.
+Median Mgas/s is execution gas divided by median wall time. These tables are the 2026-12-20 rerun of the execution harness on the current binary.
 
 | Workload | Gas | rattle-eth Mgas/s | Geth Mgas/s | revm Mgas/s | rattle-eth median / p95 ms | Geth median / p95 ms | revm median / p95 ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -189,7 +174,7 @@ revm has no RLP or MPT implementation in this harness. `ecrecover` leads Geth an
 | `verified/src/lib.rt` | plain Rattle | `bazel build //verified` with the stage-5 compiler | succeeded |
 | `verified/specs/Lib.antt` | AnTT | contracts of the helper crate | succeeded |
 
-The proved helpers include the earlier stack, gas, memory, RLP, Keccak, and jumpdest bounds, plus:
+The proved helpers include the stack, gas, memory, RLP, Keccak, and jumpdest bounds, plus:
 
 - `within_cap`
 - `dupn_immediate_ok` and `exchange_immediate_ok`
@@ -206,7 +191,7 @@ The execution client itself stays in the Rust dialect. The benchmark binary is t
 - secp256k1 recovery is variable-time. The repeated-signature bench is 34,263 ops/s, ahead of Geth's 33,854 ops/s and short of 36,000 ops/s.
 - The EVM is an interpreter.
 - The timed O3 binary is 3,387,920 bytes.
-- KZG verification uses one shared Miller loop, precomputed line evaluations for the fixed `-G2`, 8-bit comb tables for the generator multiples, and the G1 endomorphism subgroup check. The unproved O3 build already emits `mulx` for Montgomery multiplication. This pass does not add Karabina compressed cyclotomic squaring, GLV scalar multiplication, or an explicit `adcx`/`adox` schedule. An unproved build runs the reference body of an `asm fn`, and the Rattle assembly language has no ADX instructions, so those instructions would not execute in the timed binary.
+- KZG verification uses one shared Miller loop, precomputed line evaluations for the fixed `-G2`, 8-bit comb tables for the generator multiples, and the G1 endomorphism subgroup check. The unproved O3 build already emits `mulx` for Montgomery multiplication. This implementation does not add Karabina compressed cyclotomic squaring, GLV scalar multiplication, or an explicit `adcx`/`adox` schedule. An unproved build runs the reference body of an `asm fn`, and the Rattle assembly language has no ADX instructions, so those instructions would not execute in the timed binary.
 
 ## Full node and testnet
 
@@ -225,8 +210,6 @@ rattle-eth keeps an incremental account trie and rehashes only accounts touched 
 | rattle-eth | 0.977 | 9.813 | 331.462 | 1,844.70 | 41.8 |
 
 The combined wall time for the sequential import was 1.767 s. rattle-eth leads Geth and Reth on median, p95, total import time, throughput, and peak RSS. The median is under 1.5 ms, the p95 is under 13 ms, the sum is under 500 ms, and throughput is above 1,220 Mgas/s.
-
-Pass 4, on the same 140 blocks and a connection-per-request harness, measured rattle-eth at 4.081 ms median, 53.155 ms p95, 1,348.0 ms sum, and 453.59 Mgas/s.
 
 ### KZG point evaluation
 
@@ -274,7 +257,7 @@ Geth’s first shutdown left preallocated chaindata log files, which is why the 
 
 ### Live Hoodi and Sepolia
 
-These live checks are the Pass 4 measurements. Pass 5 remeasured the local node harness and did not repeat the public bootnode probe.
+These live checks were recorded in an earlier run. The local node harness was remeasured later without repeating the public bootnode probe.
 
 Outbound UDP and TCP were open from this VM.
 
@@ -293,12 +276,12 @@ Local peering also succeeded: Geth 1.17.11 connected to a listening rattle-eth n
 - Cancun GeneralStateTests: 2,642 passed, 0 failed
 - Prague, Osaka, and Amsterdam state fixtures: 13,919, 14,664, and 16,907 passed
 - Prague, Osaka, and Amsterdam blockchain fixtures: 16,540, 17,463, and 26,417 passed
-- Spec sweep total: 108,552 passed, 0 failed
+- Spec fixture total: 108,552 passed, 0 failed
 - KZG vectors: 122 passed
 - Cancun KZG fixtures: 2,969 passed
 - `bazel build //verified`: succeeded
-- Pass 3 harness on an idle machine: gas and state roots matched, and rattle-eth led Geth and revm on all 18 recorded workloads. `ecrecover` was 5.837 ms versus Geth 5.908 ms.
+- Execution harness on an idle machine: gas and state roots matched, and rattle-eth led Geth and revm on all 18 recorded workloads. `ecrecover` was 5.837 ms versus Geth 5.908 ms.
 
 Raw node samples are in `bench/results/node-benchmarks.json`. The Hoodi payloads are cached in `bench/results/hoodi-payloads-140.json`.
 
-Pass 3 raw samples are in `bench/results/latest.json`. System measurements are in `bench/results/system.json`. The node run is in `bench/results/node-benchmarks.json`.
+Execution harness raw samples are in `bench/results/latest.json`. System measurements are in `bench/results/system.json`. The node run is in `bench/results/node-benchmarks.json`.
