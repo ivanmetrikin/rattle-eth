@@ -5,12 +5,13 @@ use crate::state::{Account, State};
 use crate::u256::U256;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
 enum Undo {
-    Account([u8; 20], Option<Account>),
+    Account(u32),
     Storage([u8; 20], [u8; 32], U256),
     Transient(([u8; 20], [u8; 32]), Option<U256>),
     WarmAccount([u8; 20]),
-    Slot(([u8; 20], [u8; 32]), Option<SlotRec>),
+    Slot(u32),
     Created([u8; 20]),
     Selfdestruct([u8; 20]),
 }
@@ -99,7 +100,7 @@ pub struct Interpreter<'a> {
     pub warm_accounts: HashMap<[u8; 20], bool>,
     pub created: HashMap<[u8; 20], bool>,
     pub selfdestructed: Vec<[u8; 20]>,
-    snapshot: Option<State>,
+    pub snapshot: Option<State>,
     orig_valid: bool,
     orig_addr: [u8; 20],
     orig_slot: [u8; 32],
@@ -108,6 +109,8 @@ pub struct Interpreter<'a> {
     warm_addr: [u8; 20],
     warm_slot: [u8; 32],
     undo: Vec<Undo>,
+    account_undo: Vec<([u8; 20], Option<Account>)>,
+    slot_undo: Vec<(([u8; 20], [u8; 32]), Option<SlotRec>)>,
     journal: u32,
     depth: u32,
     pub state_gas_left: u64,
@@ -139,6 +142,8 @@ impl<'a> Interpreter<'a> {
             warm_addr: [0u8; 20],
             warm_slot: [0u8; 32],
             undo: Vec::new(),
+            account_undo: Vec::new(),
+            slot_undo: Vec::new(),
             journal: 0,
             depth: 0,
             state_gas_left: 0,
@@ -199,7 +204,14 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn begin(&mut self) {
-        self.snapshot = Some(self.state.clone());
+        self.undo.clear();
+        self.account_undo.clear();
+        self.slot_undo.clear();
+        if self.undo.capacity() < 256 {
+            self.undo.reserve(256);
+        }
+        self.journal = 1;
+        self.snapshot = None;
         self.warm_accounts.insert(self.tx.origin, true);
         self.warm_accounts.insert(self.block.coinbase, true);
         let last = if self.block.fork.at_least_prague() { 0x11 } else { 10 };
@@ -218,13 +230,13 @@ impl<'a> Interpreter<'a> {
     pub fn finalize_selfdestructs(&mut self) {
         for addr in self.selfdestructed.drain(..) {
             if self.block.fork.is_amsterdam() {
-                if let Some(acc) = self.state.accounts.get_mut(&addr) {
+                if let Some(acc) = self.state.touch_account(addr) {
                     acc.nonce = 0;
-                    acc.code.clear();
+                    acc.clear_code();
                     acc.storage.clear();
                 }
             } else {
-                self.state.accounts.remove(&addr);
+                self.state.remove_account(addr);
             }
         }
     }
@@ -238,14 +250,15 @@ impl<'a> Interpreter<'a> {
     }
 
     pub fn commit_snapshot(&mut self) {
-        self.snapshot = Some(self.state.clone());
+        self.undo.clear();
+        self.snapshot = None;
     }
 
     pub fn revert_all(&mut self) {
         self.selfdestructed.clear();
-        if let Some(s) = self.snapshot.take() {
-            *self.state = s;
-        }
+        self.rewind(0);
+        self.undo.clear();
+        self.snapshot = None;
     }
 
     pub fn call_message(
@@ -284,28 +297,33 @@ impl<'a> Interpreter<'a> {
             return;
         }
         let prev = self.state.accounts.get(&addr).cloned();
-        self.undo.push(Undo::Account(addr, prev));
+        let index = self.account_undo.len() as u32;
+        self.account_undo.push((addr, prev));
+        self.undo.push(Undo::Account(index));
     }
 
     fn journal_storage(&mut self, addr: [u8; 20], slot: [u8; 32]) {
         if self.journal == 0 {
             return;
         }
-        let prev = self.state.storage(&addr, &slot);
+        let prev = self.state.storage_for_sstore(&addr, &slot);
+        self.undo.push(Undo::Storage(addr, slot, prev));
+    }
+
+    fn journal_storage_prev(&mut self, addr: [u8; 20], slot: [u8; 32], prev: U256) {
+        if self.journal == 0 {
+            return;
+        }
         self.undo.push(Undo::Storage(addr, slot, prev));
     }
 
     fn rewind(&mut self, mark: usize) {
         while self.undo.len() > mark {
             match self.undo.pop().unwrap() {
-                Undo::Account(addr, prev) => match prev {
-                    Some(account) => {
-                        self.state.accounts.insert(addr, account);
-                    }
-                    None => {
-                        self.state.accounts.remove(&addr);
-                    }
-                },
+                Undo::Account(index) => {
+                    let (addr, prev) = self.account_undo[index as usize].clone();
+                    self.state.restore_account(addr, prev);
+                }
                 Undo::Storage(addr, slot, prev) => {
                     self.state.set_storage(addr, slot, prev);
                 }
@@ -320,14 +338,17 @@ impl<'a> Interpreter<'a> {
                 Undo::WarmAccount(addr) => {
                     self.warm_accounts.remove(&addr);
                 }
-                Undo::Slot(key, prev) => match prev {
-                    Some(rec) => {
-                        self.slot_rec.insert(key, rec);
+                Undo::Slot(index) => {
+                    let (key, prev) = self.slot_undo[index as usize];
+                    match prev {
+                        Some(rec) => {
+                            self.slot_rec.insert(key, rec);
+                        }
+                        None => {
+                            self.slot_rec.remove(&key);
+                        }
                     }
-                    None => {
-                        self.slot_rec.remove(&key);
-                    }
-                },
+                }
                 Undo::Created(addr) => {
                     self.created.remove(&addr);
                 }
@@ -395,9 +416,13 @@ impl<'a> Interpreter<'a> {
     }
 
     fn remember_slot(&mut self, key: ([u8; 20], [u8; 32]), rec: SlotRec) {
-        if self.journal > 0 {
+        // Top-level failure restores the slot_rec snapshot taken by the call.
+        // Nested frames rewind slot records from the journal.
+        if self.journal > 1 {
             let prev = self.slot_rec.get(&key).copied();
-            self.undo.push(Undo::Slot(key, prev));
+            let index = self.slot_undo.len() as u32;
+            self.slot_undo.push((key, prev));
+            self.undo.push(Undo::Slot(index));
         }
         self.slot_rec.insert(key, rec);
     }
@@ -734,6 +759,7 @@ impl<'a> Interpreter<'a> {
             self.journal_account(caller);
             let acc = self.state.get_mut_or_create(caller);
             acc.nonce += 1;
+            self.state.mark_dirty(caller);
         }
         if let Some(existing) = self.state.get(&addr) {
             if existing.nonce != 0 || !existing.code.is_empty() {
@@ -745,11 +771,7 @@ impl<'a> Interpreter<'a> {
         if nested_create {
             self.journal += 1;
         }
-        let snapshot = if nested_create {
-            None
-        } else {
-            Some(self.state.clone())
-        };
+        let snapshot: Option<crate::state::State> = None;
         let transient_before = if nested_create {
             None
         } else {
@@ -886,7 +908,7 @@ impl<'a> Interpreter<'a> {
                     }
                     if result.success {
                         self.journal_account(addr);
-                        self.state.get_mut_or_create(addr).code = result.output.clone();
+                        self.state.set_code(addr, result.output.clone());
                         result.created = Some(addr);
                         result.output = Vec::new();
                     }
@@ -897,11 +919,8 @@ impl<'a> Interpreter<'a> {
             self.journal -= 1;
         }
         if !result.success {
-            if nested_create {
-                self.rewind(undo_mark);
-            } else if let Some(saved) = snapshot {
-                *self.state = saved;
-            }
+            let _ = snapshot;
+            self.rewind(undo_mark);
             self.logs.truncate(logs_len);
             self.refund = refund_before;
             if !nested_create {
@@ -1036,11 +1055,7 @@ impl<'a> Interpreter<'a> {
         if nested_call {
             self.journal += 1;
         }
-        let snapshot = if nested_call {
-            None
-        } else {
-            Some(self.state.clone())
-        };
+        let snapshot: Option<crate::state::State> = None;
         let logs_len = self.logs.len();
         let refund_before = self.refund;
         let transient_before = if nested_call {
@@ -1101,10 +1116,8 @@ impl<'a> Interpreter<'a> {
                 // creation charge that never landed.
                 if nested_call {
                     self.journal -= 1;
-                    self.rewind(undo_mark);
-                } else if let Some(saved) = snapshot {
-                    *self.state = saved;
                 }
+                self.rewind(undo_mark);
                 if nested {
                     self.restore_state_gas(
                         state_gas_before.0,
@@ -1170,11 +1183,8 @@ impl<'a> Interpreter<'a> {
             self.journal -= 1;
         }
         if !result.success {
-            if nested_call {
-                self.rewind(undo_mark);
-            } else if let Some(saved) = snapshot {
-                *self.state = saved;
-            }
+            let _ = snapshot;
+            self.rewind(undo_mark);
             self.logs.truncate(logs_len);
             self.refund = refund_before;
             if !nested_call {
@@ -1321,7 +1331,6 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
             if op == 0x55
-                && self.journal == 0
                 && !self.block.fork.is_amsterdam()
                 && !frame.static_call
                 && frame.gas > 2300
@@ -1385,28 +1394,24 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     if !cached_slot {
-                        if self.journal == 0 {
+                        let rec = SlotRec {
+                            original,
+                            known: true,
+                            warm: true,
+                        };
+                        if self.journal <= 1 {
                             if self.slot_rec.capacity() < 64 {
                                 self.slot_rec.reserve(64);
                             }
-                            self.slot_rec.insert(
-                                (frame.address, slot),
-                                SlotRec {
-                                    original,
-                                    known: true,
-                                    warm: true,
-                                },
-                            );
+                            self.slot_rec.insert((frame.address, slot), rec);
                         } else {
-                            self.remember_slot(
-                                (frame.address, slot),
-                                SlotRec {
-                                    original,
-                                    known: true,
-                                    warm: true,
-                                },
-                            );
+                            self.remember_slot((frame.address, slot), rec);
                         }
+                        if self.journal > 0 {
+                            self.undo.push(Undo::Storage(frame.address, slot, current));
+                        }
+                    } else if self.journal > 0 && current != val {
+                        self.undo.push(Undo::Storage(frame.address, slot, current));
                     }
                     self.warm_valid = true;
                     self.warm_addr = frame.address;
@@ -1791,7 +1796,7 @@ impl<'a> Interpreter<'a> {
                 }
                 frame.gas -= extra;
                 let hash = if self.state.exists(&addr) {
-                    keccak256(&self.state.code(&addr))
+                    self.state.code_hash(&addr)
                 } else {
                     [0u8; 32]
                 };

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ import signal
 import statistics
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -51,17 +53,57 @@ def jwt(secret: bytes) -> str:
     return f"{header}.{payload}.{b64(sig)}"
 
 
+_CONNECTIONS = {}
+_JWT_CACHE = {}
+
+
 def rpc(url, method, params, secret=None, timeout=60):
-    headers = {"content-type": "application/json", "user-agent": "rattle-eth-bench"}
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "http" or parsed.hostname is None or parsed.port is None:
+        headers = {"content-type": "application/json", "user-agent": "rattle-eth-bench"}
+        if secret is not None:
+            headers["Authorization"] = "Bearer " + jwt(secret)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.load(resp)
+        if "error" in body:
+            raise RuntimeError((url, method, body["error"]))
+        return body["result"]
+
+    key = (parsed.hostname, parsed.port)
+    conn = _CONNECTIONS.get(key)
+    if conn is None:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        _CONNECTIONS[key] = conn
+    headers = {
+        "content-type": "application/json",
+        "user-agent": "rattle-eth-bench",
+        "connection": "keep-alive",
+    }
     if secret is not None:
-        headers["Authorization"] = "Bearer " + jwt(secret)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
-        headers=headers,
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.load(resp)
+        cached = _JWT_CACHE.get(secret)
+        now = time.time()
+        if cached is None or now - cached[0] > 20:
+            cached = (now, jwt(secret))
+            _JWT_CACHE[secret] = cached
+        headers["Authorization"] = "Bearer " + cached[1]
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    try:
+        conn.request("POST", parsed.path or "/", body=payload, headers=headers)
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+    except Exception:
+        conn.close()
+        _CONNECTIONS.pop(key, None)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+        _CONNECTIONS[key] = conn
+        conn.request("POST", parsed.path or "/", body=payload, headers=headers)
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
     if "error" in body:
         raise RuntimeError((url, method, body["error"]))
     return body["result"]

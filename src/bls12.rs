@@ -1153,7 +1153,14 @@ fn fp12_mul(a: Fp12, b: Fp12) -> Fp12 {
     }
 }
 fn fp12_sqr(a: Fp12) -> Fp12 {
-    fp12_mul(a, a)
+    // Complex squaring: (c0 + c1 v)^2 = c0^2 + c1^2 v + 2 c0 c1 v, with v^2 the Fp6 twist.
+    let t0 = fp6_sqr(a.c0);
+    let t1 = fp6_sqr(a.c1);
+    let t2 = fp6_mul(a.c0, a.c1);
+    Fp12 {
+        c0: fp6_add(t0, fp6_mul_v(t1)),
+        c1: fp6_add(t2, t2),
+    }
 }
 fn fp12_conj(a: Fp12) -> Fp12 {
     Fp12 {
@@ -1642,11 +1649,8 @@ fn read_g1(input: &[u8], off: usize, subgroup: bool) -> Result<G1, ()> {
         return Err(());
     }
     let p = g1_from_affine(x, y);
-    if subgroup {
-        let q = g1_mul(p, &CURVE_ORDER);
-        if !g1_is_inf(q) {
-            return Err(());
-        }
+    if subgroup && !g1_in_subgroup(p) {
+        return Err(());
     }
     Ok(p)
 }
@@ -2223,11 +2227,231 @@ fn decompress_g1(bytes: &[u8]) -> Result<G1, ()> {
         return Err(());
     }
     let p = g1_from_affine(x, y);
-    let q = g1_mul(p, &CURVE_ORDER);
-    if !g1_is_inf(q) {
+    if !g1_in_subgroup(p) {
         return Err(());
     }
     Ok(p)
+}
+
+fn g1_neg(p: G1) -> G1 {
+    G1 {
+        x: p.x,
+        y: fp_neg(p.y),
+        z: p.z,
+    }
+}
+
+fn g1_eq(p: G1, q: G1) -> bool {
+    if g1_is_inf(p) || g1_is_inf(q) {
+        return g1_is_inf(p) && g1_is_inf(q);
+    }
+    let z1z1 = fp_sqr(p.z);
+    let z2z2 = fp_sqr(q.z);
+    if fp_mul(p.x, z2z2) != fp_mul(q.x, z1z1) {
+        return false;
+    }
+    let z1z1z1 = fp_mul(z1z1, p.z);
+    let z2z2z2 = fp_mul(z2z2, q.z);
+    fp_mul(p.y, z2z2z2) == fp_mul(q.y, z1z1z1)
+}
+
+/// Multiply by the BLS parameter |x| = 0xd201000000010000, then negate because x is negative.
+fn g1_mul_by_x(p: G1) -> G1 {
+    let mut acc = g1_inf();
+    let mut tmp = p;
+    let mut x = BLS_X >> 1;
+    while x != 0 {
+        tmp = g1_double(tmp);
+        if x & 1 == 1 {
+            acc = g1_add_pts(acc, tmp);
+        }
+        x >>= 1;
+    }
+    g1_neg(acc)
+}
+
+/// Fast G1 subgroup check: φ(P) == [-x²]P.
+fn g1_in_subgroup(p: G1) -> bool {
+    if g1_is_inf(p) {
+        return true;
+    }
+    let phi = G1 {
+        x: fp_mul(p.x, BETA),
+        y: p.y,
+        z: p.z,
+    };
+    let minus_x2 = g1_neg(g1_mul_by_x(g1_mul_by_x(p)));
+    g1_eq(phi, minus_x2)
+}
+
+#[derive(Clone, Copy)]
+struct G1Affine {
+    x: Fp,
+    y: Fp,
+    inf: bool,
+}
+
+#[derive(Clone, Copy)]
+struct G2Affine {
+    x: Fp2,
+    y: Fp2,
+    inf: bool,
+}
+
+fn scalar_byte(k: &[u64], window: usize) -> usize {
+    let bit = window * 8;
+    let limb = bit / 64;
+    let shift = bit % 64;
+    if limb >= k.len() {
+        return 0;
+    }
+    let mut v = k[limb] >> shift;
+    if shift > 56 && limb + 1 < k.len() {
+        v |= k[limb + 1] << (64 - shift);
+    }
+    (v & 0xff) as usize
+}
+
+fn g1_to_affine(p: G1) -> G1Affine {
+    let (x, y, inf) = g1_affine(p);
+    G1Affine { x, y, inf }
+}
+
+fn g2_to_affine(p: G2) -> G2Affine {
+    let (x, y, inf) = g2_affine(p);
+    G2Affine { x, y, inf }
+}
+
+fn g1_add_mixed(p: G1, q: G1Affine) -> G1 {
+    if q.inf {
+        return p;
+    }
+    if g1_is_inf(p) {
+        return g1_from_affine(q.x, q.y);
+    }
+    let z1z1 = fp_sqr(p.z);
+    let u2 = fp_mul(q.x, z1z1);
+    let s2 = fp_mul(q.y, fp_mul(p.z, z1z1));
+    if p.x == u2 {
+        if p.y == s2 {
+            return g1_double(p);
+        }
+        return g1_inf();
+    }
+    let h = fp_sub(u2, p.x);
+    let rr = fp_sub(s2, p.y);
+    let hh = fp_sqr(h);
+    let hhh = fp_mul(h, hh);
+    let v = fp_mul(p.x, hh);
+    let x3 = fp_sub(fp_sub(fp_sqr(rr), hhh), fp_add(v, v));
+    let y3 = fp_sub(fp_mul(rr, fp_sub(v, x3)), fp_mul(p.y, hhh));
+    let z3 = fp_mul(h, p.z);
+    G1 { x: x3, y: y3, z: z3 }
+}
+
+fn g2_add_mixed(p: G2, q: G2Affine) -> G2 {
+    if q.inf {
+        return p;
+    }
+    if g2_is_inf(p) {
+        return g2_from_affine(q.x, q.y);
+    }
+    let z1z1 = fp2_sqr(p.z);
+    let u2 = fp2_mul(q.x, z1z1);
+    let s2 = fp2_mul(q.y, fp2_mul(p.z, z1z1));
+    if p.x == u2 {
+        if p.y == s2 {
+            return g2_double(p);
+        }
+        return g2_inf();
+    }
+    let h = fp2_sub(u2, p.x);
+    let rr = fp2_sub(s2, p.y);
+    let hh = fp2_sqr(h);
+    let hhh = fp2_mul(h, hh);
+    let v = fp2_mul(p.x, hh);
+    let x3 = fp2_sub(fp2_sub(fp2_sqr(rr), hhh), fp2_add(v, v));
+    let y3 = fp2_sub(fp2_mul(rr, fp2_sub(v, x3)), fp2_mul(p.y, hhh));
+    let z3 = fp2_mul(h, p.z);
+    G2 { x: x3, y: y3, z: z3 }
+}
+
+fn g1_comb_table() -> &'static Vec<G1Affine> {
+    static TABLE: std::sync::OnceLock<Vec<G1Affine>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![G1Affine { x: fp_zero(), y: fp_zero(), inf: true }; 32 * 256];
+        let mut base = g1_generator();
+        let mut w = 0;
+        while w < 32 {
+            let mut acc = g1_inf();
+            let mut d = 1;
+            while d < 256 {
+                acc = g1_add_pts(acc, base);
+                table[w * 256 + d] = g1_to_affine(acc);
+                d += 1;
+            }
+            let mut i = 0;
+            while i < 8 {
+                base = g1_double(base);
+                i += 1;
+            }
+            w += 1;
+        }
+        table
+    })
+}
+
+fn g2_comb_table() -> &'static Vec<G2Affine> {
+    static TABLE: std::sync::OnceLock<Vec<G2Affine>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![G2Affine { x: fp2_zero(), y: fp2_zero(), inf: true }; 32 * 256];
+        let mut base = g2_generator();
+        let mut w = 0;
+        while w < 32 {
+            let mut acc = g2_inf();
+            let mut d = 1;
+            while d < 256 {
+                acc = g2_add_pts(acc, base);
+                table[w * 256 + d] = g2_to_affine(acc);
+                d += 1;
+            }
+            let mut i = 0;
+            while i < 8 {
+                base = g2_double(base);
+                i += 1;
+            }
+            w += 1;
+        }
+        table
+    })
+}
+
+fn g1_mul_gen(k: &[u64]) -> G1 {
+    let table = g1_comb_table();
+    let mut acc = g1_inf();
+    let mut w = 0;
+    while w < 32 {
+        let digit = scalar_byte(k, w);
+        if digit != 0 {
+            acc = g1_add_mixed(acc, table[w * 256 + digit]);
+        }
+        w += 1;
+    }
+    acc
+}
+
+fn g2_mul_gen(k: &[u64]) -> G2 {
+    let table = g2_comb_table();
+    let mut acc = g2_inf();
+    let mut w = 0;
+    while w < 32 {
+        let digit = scalar_byte(k, w);
+        if digit != 0 {
+            acc = g2_add_mixed(acc, table[w * 256 + digit]);
+        }
+        w += 1;
+    }
+    acc
 }
 
 fn g1_generator() -> G1 {
@@ -2256,6 +2480,82 @@ fn g2_neg(p: G2) -> G2 {
         y: fp2_neg(p.y),
         z: p.z,
     }
+}
+
+fn miller_lines(q: G2) -> Vec<(Fp2, Fp2, Fp2)> {
+    let mut lines = Vec::new();
+    if g2_is_inf(q) {
+        return lines;
+    }
+    let (qx, qy, _) = g2_affine(q);
+    let base = g2_from_affine(qx, qy);
+    let mut cur = base;
+    let mut found = false;
+    let mut bit = 64;
+    while bit > 0 {
+        bit -= 1;
+        let b = (((BLS_X >> 1) >> bit) & 1) == 1;
+        if !found {
+            found = b;
+            continue;
+        }
+        lines.push(doubling_step(&mut cur));
+        if b {
+            lines.push(addition_step(&mut cur, base));
+        }
+    }
+    lines.push(doubling_step(&mut cur));
+    lines
+}
+
+fn neg_g2_lines() -> &'static Vec<(Fp2, Fp2, Fp2)> {
+    static LINES: std::sync::OnceLock<Vec<(Fp2, Fp2, Fp2)>> = std::sync::OnceLock::new();
+    LINES.get_or_init(|| miller_lines(g2_neg(g2_generator())))
+}
+
+/// One shared Miller loop for e(p1, -G2) * e(p2, q2), with fixed lines for -G2.
+fn kzg_miller_product(p1: G1, p2: G1, q2: G2) -> Fp12 {
+    let p1_inf = g1_is_inf(p1);
+    let p2_inf = g1_is_inf(p2) || g2_is_inf(q2);
+    if p1_inf && p2_inf {
+        return fp12_one();
+    }
+    if p2_inf {
+        return miller(p1, g2_neg(g2_generator()));
+    }
+    if p1_inf {
+        return miller(p2, q2);
+    }
+    let (x1, y1, _) = g1_affine(p1);
+    let (x2, y2, _) = g1_affine(p2);
+    let (qx, qy, _) = g2_affine(q2);
+    let base = g2_from_affine(qx, qy);
+    let mut cur = base;
+    let lines = neg_g2_lines();
+    let mut line_at = 0usize;
+    let mut f = fp12_one();
+    let mut found = false;
+    let mut bit = 64;
+    while bit > 0 {
+        bit -= 1;
+        let b = (((BLS_X >> 1) >> bit) & 1) == 1;
+        if !found {
+            found = b;
+            continue;
+        }
+        f = ell(f, lines[line_at], x1, y1);
+        line_at += 1;
+        f = ell(f, doubling_step(&mut cur), x2, y2);
+        if b {
+            f = ell(f, lines[line_at], x1, y1);
+            line_at += 1;
+            f = ell(f, addition_step(&mut cur, base), x2, y2);
+        }
+        f = fp12_sqr(f);
+    }
+    f = ell(f, lines[line_at], x1, y1);
+    f = ell(f, doubling_step(&mut cur), x2, y2);
+    fp12_conj(f)
 }
 
 /// Verify an EIP-4844 KZG opening proof.
@@ -2290,10 +2590,11 @@ pub fn kzg_point_evaluation(input: &[u8]) -> Result<Vec<u8>, ()> {
     } else {
         scalar_neg(&z32)
     };
-    let p_minus_y = g1_add_pts(commit, g1_mul(g1_generator(), &y_neg));
-    let x_minus_z = g2_add_pts(g2_setup(), g2_mul(g2_generator(), &z_neg));
-    let acc = fp12_mul(miller(p_minus_y, g2_neg(g2_generator())), miller(proof, x_minus_z));
-    if !fp12_is_one(final_exp(acc)) {
+    let p_minus_y = g1_add_pts(commit, g1_mul_gen(&y_neg));
+    let x_minus_z = g2_add_pts(g2_setup(), g2_mul_gen(&z_neg));
+    let acc = kzg_miller_product(p_minus_y, proof, x_minus_z);
+    // The final exponentiation fixes 1, so a Miller product of 1 already verifies.
+    if !fp12_is_one(acc) && !fp12_is_one(final_exp(acc)) {
         return Err(());
     }
     let mut out = vec![0u8; 64];

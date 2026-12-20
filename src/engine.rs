@@ -27,6 +27,7 @@ fn serve(addr: &str, node: Arc<Mutex<Node>>, secret: Option<[u8; 32]>) -> Result
     println!("rattle-eth JSON-RPC listening on {addr}");
     loop {
         let (stream, _) = listener.accept().map_err(|e| format!("accept: {e}"))?;
+        let _ = stream.set_nodelay(true);
         let node = node.clone();
         std::thread::spawn(move || {
             let _ = handle_conn(stream, node, secret);
@@ -35,41 +36,59 @@ fn serve(addr: &str, node: Arc<Mutex<Node>>, secret: Option<[u8; 32]>) -> Result
 }
 
 fn handle_conn(mut stream: TcpStream, node: Arc<Mutex<Node>>, secret: Option<[u8; 32]>) -> Result<(), String> {
-    let req = read_http(&mut stream)?;
-    if let Some(secret) = secret {
-        if !jwt_ok(&req, &secret) {
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"unauthorized\"}}";
-            write_http(&mut stream, 401, body)?;
+    let mut pending = Vec::new();
+    loop {
+        let req = match read_http(&mut stream, &mut pending)? {
+            Some(req) => req,
+            None => return Ok(()),
+        };
+        let keep = !req.to_ascii_lowercase().contains("connection: close");
+        if let Some(secret) = secret {
+            if !jwt_ok(&req, &secret) {
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"unauthorized\"}}";
+                write_http(&mut stream, 401, body, keep)?;
+                if !keep {
+                    return Ok(());
+                }
+                continue;
+            }
+        }
+        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+        let response = dispatch(body, &node, secret.is_some());
+        write_http(&mut stream, 200, &response, keep)?;
+        if !keep {
             return Ok(());
         }
     }
-    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-    let response = dispatch(body, &node, secret.is_some());
-    write_http(&mut stream, 200, &response)?;
-    Ok(())
 }
 
-fn read_http(stream: &mut TcpStream) -> Result<String, String> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+fn read_http(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Result<Option<String>, String> {
+    let mut tmp = [0u8; 8192];
     loop {
-        let n = stream.read(&mut tmp).map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(header_end) = find_headers(&buf) {
-            let headers = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+        if let Some(header_end) = find_headers(pending) {
+            let headers = std::str::from_utf8(&pending[..header_end]).unwrap_or("");
             let len = content_length(headers);
-            if buf.len() >= header_end + 4 + len {
-                break;
+            let end = header_end + 4 + len;
+            if pending.len() >= end {
+                let req = pending[..end].to_vec();
+                pending.drain(..end);
+                return String::from_utf8(req)
+                    .map(Some)
+                    .map_err(|_| String::from("utf8"));
             }
         }
-        if buf.len() > 16 * 1024 * 1024 {
+        let n = stream.read(&mut tmp).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            if pending.is_empty() {
+                return Ok(None);
+            }
+            return Err(String::from("short request"));
+        }
+        pending.extend_from_slice(&tmp[..n]);
+        if pending.len() > 16 * 1024 * 1024 {
             return Err(String::from("request too large"));
         }
     }
-    String::from_utf8(buf).map_err(|_| String::from("utf8"))
 }
 
 fn find_headers(buf: &[u8]) -> Option<usize> {
@@ -86,10 +105,11 @@ fn content_length(headers: &str) -> usize {
     0
 }
 
-fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> Result<(), String> {
+fn write_http(stream: &mut TcpStream, status: u16, body: &str, keep: bool) -> Result<(), String> {
     let reason = if status == 200 { "OK" } else { "Unauthorized" };
+    let conn = if keep { "keep-alive" } else { "close" };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -459,6 +479,16 @@ fn eth_call(method: &str, params: &[Json], node: &Arc<Mutex<Node>>) -> Result<St
                 Json::Bool(b) => Some(*b),
                 _ => None,
             }).unwrap_or(false);
+            if number == guard.head().header.number {
+                let cached = if full {
+                    guard.latest_json_full.clone()
+                } else {
+                    guard.latest_json.clone()
+                };
+                if let Some(json) = cached {
+                    return Ok(json);
+                }
+            }
             match guard.block_by_number(number) {
                 Some(block) => Ok(node::block_json(block, full)),
                 None => Ok(String::from("null")),
@@ -513,7 +543,7 @@ fn eth_call(method: &str, params: &[Json], node: &Arc<Mutex<Node>>) -> Result<St
                 .transpose()?
                 .unwrap_or(guard.head().header.gas_limit);
             drop(guard);
-            let guard = node.lock().unwrap();
+            let mut guard = node.lock().unwrap();
             let output = guard.call(from, to, data, value, gas)?;
             Ok(format!("\"{}\"", hex::encode_prefixed(&output)))
         }

@@ -44,6 +44,8 @@ pub struct Node {
     pub payloads: HashMap<[u8; 8], BuiltPayload>,
     pub safe: [u8; 32],
     pub finalized: [u8; 32],
+    pub latest_json: Option<String>,
+    pub latest_json_full: Option<String>,
 }
 
 impl Node {
@@ -59,6 +61,8 @@ impl Node {
             payloads: HashMap::new(),
             safe: [0u8; 32],
             finalized: [0u8; 32],
+            latest_json: None,
+            latest_json_full: None,
         };
         if node.db.has_head() {
             node.reload()?;
@@ -85,42 +89,42 @@ impl Node {
             block_access_list: Vec::new(),
         };
         self.state = self.spec.state.clone();
-        self.db.put_header(0, &raw_header)?;
-        self.db.put_body(0, &raw_body)?;
-        self.db.put_receipts(0, &[])?;
-        self.db.put_hash_index(&hash, 0)?;
-        self.db.put_state(&self.state)?;
-        self.db.write_head(0, &hash)?;
+        self.db
+            .append_commit(0, &hash, &raw_header, &raw_body, &[], &self.state)?;
+        self.state.clear_dirty();
         self.by_hash.insert(hash, 0);
         self.safe = hash;
         self.finalized = hash;
         self.blocks.push(stored);
+        self.refresh_latest_json();
         Ok(())
     }
 
     fn reload(&mut self) -> Result<(), String> {
-        let (head, hash) = self.db.read_head()?;
-        self.state = self.db.get_state()?;
-        for number in 0..=head {
-            let raw_header = self.db.get_header(number)?;
-            let mut header = db_header(&raw_header)?;
+        let wal = self.db.load_wal()?;
+        let last = wal.last().ok_or_else(|| String::from("empty wal"))?;
+        let head = last.number;
+        let hash = last.hash;
+        for record in wal {
+            let mut header = db_header(&record.header)?;
             self.decorate(&mut header);
             let got = header.hash();
-            let raw_body = self.db.get_body(number)?;
-            let (txs, withdrawals) = decode_body(&raw_body)?;
-            let receipt_raw = self.db.get_receipts(number).unwrap_or_default();
+            let (txs, withdrawals) = decode_body(&record.body)?;
+            let receipt_raw = split_receipts(&record.receipts)?;
             let receipts = decode_receipts(&receipt_raw, &txs)?;
-            let block_hash = if number == head { hash } else { got };
-            if got != block_hash && number == head {
+            if record.number == head && got != hash {
                 return Err(String::from("head hash mismatch"));
             }
-            self.index_txs(number, &txs);
-            self.by_hash.insert(got, number);
+            self.index_txs(record.number, &txs);
+            self.by_hash.insert(got, record.number);
+            if record.number == head {
+                self.state = record.state;
+            }
             self.blocks.push(StoredBlock {
                 header,
                 hash: got,
-                raw_header,
-                raw_body,
+                raw_header: record.header,
+                raw_body: record.body,
                 txs,
                 withdrawals,
                 receipts,
@@ -128,8 +132,13 @@ impl Node {
                 block_access_list: Vec::new(),
             });
         }
+        if self.blocks.last().map(|b| b.header.number) != Some(head) {
+            return Err(String::from("head number"));
+        }
+        self.state.clear_dirty();
         self.safe = hash;
         self.finalized = self.blocks[0].hash;
+        self.refresh_latest_json();
         Ok(())
     }
 
@@ -174,12 +183,14 @@ impl Node {
         expected_hash: Option<[u8; 32]>,
     ) -> Result<[u8; 32], String> {
         self.decorate(&mut header);
-        let parent = self
-            .block_by_hash(&header.parent_hash)
+        let parent_hash = header.parent_hash;
+        let parent_header = self
+            .block_by_hash(&parent_hash)
             .ok_or_else(|| String::from("unknown parent"))?
+            .header
             .clone();
-        header.block_hashes = self.ancestor_hashes(parent.header.number);
-        validate_against_parent(&header, &parent.header, header.fork)?;
+        header.block_hashes = self.ancestor_hashes(parent_header.number);
+        validate_against_parent(&header, &parent_header, header.fork)?;
         let hash = header.hash();
         if let Some(expect) = expected_hash {
             if expect != hash {
@@ -197,45 +208,61 @@ impl Node {
                 return Err(String::from("withdrawals root"));
             }
         }
-        let mut state = self.state.clone();
         // Parent state is the live state only when importing on the head.
-        if parent.hash != self.head().hash {
+        if parent_hash != self.head().hash {
             return Err(String::from("parent is not head"));
         }
-        let result = stf::execute_block_with(&mut state, &header, &txs, parent.hash, &withdrawals)?;
+        self.state.begin_block_undo();
+        let result = match stf::execute_block_with(&mut self.state, &header, &txs, parent_hash, &withdrawals) {
+            Ok(result) => result,
+            Err(err) => {
+                self.state.revert_block_undo();
+                return Err(err);
+            }
+        };
         if header.state_root != result.state_root
             || header.receipts_root != result.receipts_root
             || header.logs_bloom != result.logs_bloom
             || header.gas_used != result.gas_used
         {
+            self.state.revert_block_undo();
             return Err(String::from("post-state mismatch"));
         }
         if let Some(blob) = header.blob_gas_used {
             if blob != result.blob_gas_used {
+                self.state.revert_block_undo();
                 return Err(String::from("blob gas used"));
             }
         }
         if let Some(expect) = header.requests_hash {
             if expect != result.requests_hash {
+                self.state.revert_block_undo();
                 return Err(String::from("requests hash"));
             }
         }
         if let Some(expect) = header.block_access_list_hash {
             if expect != result.block_access_list_hash {
+                self.state.revert_block_undo();
                 return Err(String::from("block access list hash"));
             }
         }
         let raw_header = header.encode();
         let raw_body = encode_body(&txs, &withdrawals, header.withdrawals_root.is_some());
-        self.db.put_header(header.number, &raw_header)?;
-        self.db.put_body(header.number, &raw_body)?;
-        self.db.put_receipts(header.number, &result.receipts)?;
-        self.db.put_hash_index(&hash, header.number)?;
-        self.db.put_state(&state)?;
-        self.db.write_head(header.number, &hash)?;
+        if let Err(err) = self.db.append_commit(
+            header.number,
+            &hash,
+            &raw_header,
+            &raw_body,
+            &result.receipts,
+            &self.state,
+        ) {
+            self.state.revert_block_undo();
+            return Err(err);
+        }
+        self.state.clear_dirty();
+        self.state.commit_block_undo();
         self.index_txs(header.number, &txs);
         self.by_hash.insert(hash, header.number);
-        self.state = state;
         self.blocks.push(StoredBlock {
             header,
             hash,
@@ -247,7 +274,15 @@ impl Node {
             requests: result.requests,
             block_access_list: result.block_access_list,
         });
+        self.refresh_latest_json();
         Ok(hash)
+    }
+
+    pub fn refresh_latest_json(&mut self) {
+        if let Some(block) = self.blocks.last() {
+            self.latest_json = Some(block_json(block, false));
+            self.latest_json_full = Some(block_json(block, true));
+        }
     }
 
     pub fn set_head(&mut self, hash: [u8; 32]) -> Result<(), String> {
@@ -375,7 +410,7 @@ impl Node {
     }
 
     pub fn call(
-        &self,
+        &mut self,
         from: [u8; 20],
         to: Option<[u8; 20]>,
         data: Vec<u8>,
@@ -400,9 +435,8 @@ impl Node {
             slot_number: head.header.slot_number.unwrap_or(0),
         };
         let _ = (target, max);
-        let mut state = self.state.clone();
         let mut interp = Interpreter::new(
-            &mut state,
+            &mut self.state,
             env,
             TxEnv {
                 origin: from,
@@ -411,7 +445,10 @@ impl Node {
                 authorizations: Vec::new(),
             },
         );
+        interp.begin();
         let result = interp.call_message(from, to, value, data, gas, to.is_none(), None);
+        interp.revert_all();
+        drop(interp);
         if result.success {
             Ok(result.output)
         } else {
@@ -560,6 +597,28 @@ pub fn decode_body(raw: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<Withdrawal>), String
 fn db_header(raw: &[u8]) -> Result<Header, String> {
     let item = rlp::decode(raw)?;
     Header::decode(&item)
+}
+
+fn split_receipts(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    if raw.len() < 4 {
+        return Err(String::from("short receipts"));
+    }
+    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let mut off = 4;
+    let mut out = Vec::new();
+    for _ in 0..count {
+        if off + 4 > raw.len() {
+            return Err(String::from("short receipt len"));
+        }
+        let n = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + n > raw.len() {
+            return Err(String::from("short receipt"));
+        }
+        out.push(raw[off..off + n].to_vec());
+        off += n;
+    }
+    Ok(out)
 }
 
 fn decode_receipts(raws: &[Vec<u8>], txs: &[Vec<u8>]) -> Result<Vec<Receipt>, String> {

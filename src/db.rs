@@ -4,11 +4,23 @@ use crate::block::{Header, Receipt};
 use crate::hex;
 use crate::state::{Account, State};
 use crate::u256::U256;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::Write;
 
 pub struct ChainDb {
     pub dir: String,
+    wal: RefCell<Option<File>>,
+}
+
+pub struct WalBlock {
+    pub number: u64,
+    pub hash: [u8; 32],
+    pub header: Vec<u8>,
+    pub body: Vec<u8>,
+    pub receipts: Vec<u8>,
+    pub state: State,
 }
 
 impl ChainDb {
@@ -19,11 +31,106 @@ impl ChainDb {
         std::fs::create_dir_all(format!("{dir}/receipts")).map_err(|e| format!("receipts: {e}"))?;
         Ok(ChainDb {
             dir: String::from(dir),
+            wal: RefCell::new(None),
         })
     }
 
     pub fn has_head(&self) -> bool {
-        std::fs::exists(format!("{}/HEAD", self.dir)).unwrap_or(false)
+        std::fs::exists(format!("{}/chain.wal", self.dir)).unwrap_or(false)
+            || std::fs::exists(format!("{}/HEAD", self.dir)).unwrap_or(false)
+    }
+
+    pub fn append_commit(
+        &self,
+        number: u64,
+        hash: &[u8; 32],
+        header: &[u8],
+        body: &[u8],
+        receipts: &[Receipt],
+        state: &State,
+    ) -> Result<(), String> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"RBLK");
+        raw.extend_from_slice(&number.to_le_bytes());
+        raw.extend_from_slice(hash);
+        push_bytes(&mut raw, header);
+        push_bytes(&mut raw, body);
+        let receipt_raw = encode_receipts(receipts);
+        push_bytes(&mut raw, &receipt_raw);
+        let state_raw = if number == 0 {
+            encode_state(state)
+        } else {
+            encode_delta(state)
+        };
+        raw.push(if number == 0 { 0 } else { 1 });
+        push_bytes(&mut raw, &state_raw);
+        let path = format!("{}/chain.wal", self.dir);
+        let mut slot = self.wal.borrow_mut();
+        if slot.is_none() {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("wal: {e}"))?;
+            *slot = Some(file);
+        }
+        let file = slot.as_mut().unwrap();
+        file.write_all(&raw).map_err(|e| format!("wal write: {e}"))?;
+        file.sync_all().map_err(|e| format!("wal sync: {e}"))?;
+        drop(slot);
+        // HEAD is a convenience pointer. Recovery trusts the fsynced WAL.
+        let text = format!("{number} {}\n", hex::encode(hash));
+        std::fs::write(format!("{}/HEAD", self.dir), text.as_bytes()).map_err(|e| format!("HEAD: {e}"))
+    }
+
+    pub fn load_wal(&self) -> Result<Vec<WalBlock>, String> {
+        let path = format!("{}/chain.wal", self.dir);
+        let raw = std::fs::read(&path).map_err(|e| format!("wal: {e}"))?;
+        let mut off = 0usize;
+        let mut out = Vec::new();
+        let mut running = State::new();
+        while off + 4 + 8 + 32 <= raw.len() {
+            if &raw[off..off + 4] != b"RBLK" {
+                break;
+            }
+            off += 4;
+            let number = u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+            off += 8;
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&raw[off..off + 32]);
+            off += 32;
+            let Some(header) = take_bytes(&raw, &mut off) else { break };
+            let Some(body) = take_bytes(&raw, &mut off) else { break };
+            let Some(receipts) = take_bytes(&raw, &mut off) else { break };
+            if off >= raw.len() {
+                break;
+            }
+            let kind = raw[off];
+            off += 1;
+            let Some(state_raw) = take_bytes(&raw, &mut off) else { break };
+            if kind == 0 {
+                running = decode_state(&state_raw)?;
+            } else {
+                if out.is_empty() {
+                    return Err(String::from("delta before snapshot"));
+                }
+                apply_delta(&mut running, &state_raw)?;
+            }
+            out.push(WalBlock {
+                number,
+                hash,
+                header,
+                body,
+                receipts,
+                state: State::new(),
+            });
+        }
+        if out.is_empty() {
+            return Err(String::from("empty wal"));
+        }
+        let last = out.len() - 1;
+        out[last].state = running;
+        Ok(out)
     }
 
     pub fn write_head(&self, number: u64, hash: &[u8; 32]) -> Result<(), String> {
@@ -120,6 +227,129 @@ impl ChainDb {
     }
 }
 
+fn push_bytes(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+}
+
+fn take_bytes(raw: &[u8], off: &mut usize) -> Option<Vec<u8>> {
+    if *off + 4 > raw.len() {
+        return None;
+    }
+    let n = u32::from_le_bytes(raw[*off..*off + 4].try_into().ok()?) as usize;
+    *off += 4;
+    if *off + n > raw.len() {
+        return None;
+    }
+    let out = raw[*off..*off + n].to_vec();
+    *off += n;
+    Some(out)
+}
+
+fn encode_account(acc: &Account) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&acc.nonce.to_le_bytes());
+    out.extend_from_slice(&acc.balance.to_be_bytes());
+    out.extend_from_slice(&(acc.code.len() as u32).to_le_bytes());
+    out.extend_from_slice(&acc.code);
+    out.extend_from_slice(&(acc.storage.len() as u32).to_le_bytes());
+    for (slot, value) in &acc.storage {
+        out.extend_from_slice(slot);
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
+fn encode_delta(state: &State) -> Vec<u8> {
+    let dirty = state.take_dirty();
+    let mut out = Vec::new();
+    out.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
+    for addr in dirty {
+        out.extend_from_slice(&addr);
+        match state.accounts.get(&addr) {
+            Some(acc) => {
+                out.push(1);
+                let enc = encode_account(acc);
+                out.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+                out.extend_from_slice(&enc);
+            }
+            None => out.push(0),
+        }
+    }
+    out
+}
+
+fn apply_delta(state: &mut State, raw: &[u8]) -> Result<(), String> {
+    if raw.len() < 4 {
+        return Err(String::from("short delta"));
+    }
+    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let mut off = 4;
+    for _ in 0..count {
+        if off + 21 > raw.len() {
+            return Err(String::from("short delta account"));
+        }
+        let mut addr = [0u8; 20];
+        addr.copy_from_slice(&raw[off..off + 20]);
+        off += 20;
+        let present = raw[off];
+        off += 1;
+        if present == 0 {
+            state.accounts.remove(&addr);
+            continue;
+        }
+        if off + 4 > raw.len() {
+            return Err(String::from("short delta len"));
+        }
+        let n = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + n > raw.len() || n < 8 + 32 + 4 + 4 {
+            return Err(String::from("short delta body"));
+        }
+        let body = &raw[off..off + n];
+        off += n;
+        let mut p = 0;
+        let nonce = u64::from_le_bytes(body[p..p + 8].try_into().unwrap());
+        p += 8;
+        let balance = U256::from_be_bytes(&body[p..p + 32]);
+        p += 32;
+        let code_len = u32::from_le_bytes(body[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        if p + code_len + 4 > body.len() {
+            return Err(String::from("short delta code"));
+        }
+        let code = body[p..p + code_len].to_vec();
+        p += code_len;
+        let slots = u32::from_le_bytes(body[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        let mut storage = HashMap::new();
+        for _ in 0..slots {
+            if p + 64 > body.len() {
+                return Err(String::from("short delta slot"));
+            }
+            let mut slot = [0u8; 32];
+            slot.copy_from_slice(&body[p..p + 32]);
+            let value = U256::from_be_bytes(&body[p + 32..p + 64]);
+            p += 64;
+            storage.insert(slot, value);
+        }
+        state.accounts.insert(addr, Account::from_parts(nonce, balance, storage, code));
+    }
+    state.invalidate_trie();
+    Ok(())
+}
+
+fn encode_receipts(receipts: &[Receipt]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(receipts.len() as u32).to_le_bytes());
+    for receipt in receipts {
+        let enc = receipt.encode();
+        raw.extend_from_slice(&(enc.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&enc);
+    }
+    raw
+}
+
 fn atomic_write(path: &str, data: &[u8]) -> Result<(), String> {
     let tmp = format!("{path}.tmp");
     {
@@ -188,15 +418,7 @@ fn decode_state(raw: &[u8]) -> Result<State, String> {
             off += 64;
             storage.insert(slot, value);
         }
-        state.accounts.insert(
-            addr,
-            Account {
-                nonce,
-                balance,
-                storage,
-                code,
-            },
-        );
+        state.accounts.insert(addr, Account::from_parts(nonce, balance, storage, code));
     }
     Ok(state)
 }

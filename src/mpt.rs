@@ -1,4 +1,4 @@
-//! Modified Merkle Patricia Trie.
+//! Modified Merkle Patricia Trie with cached node hashes.
 
 use crate::keccak::keccak256;
 use crate::rlp::{self, Rlp};
@@ -7,11 +7,23 @@ use std::collections::HashMap;
 #[derive(Clone)]
 enum Node {
     Empty,
-    Leaf { path: Vec<u8>, value: Vec<u8> },
-    Extension { path: Vec<u8>, child: Box<Node> },
+    Leaf {
+        path: Vec<u8>,
+        value: Vec<u8>,
+        hash: Option<[u8; 32]>,
+        inline: Vec<u8>,
+    },
+    Extension {
+        path: Vec<u8>,
+        child: Box<Node>,
+        hash: Option<[u8; 32]>,
+        inline: Vec<u8>,
+    },
     Branch {
         children: [Box<Node>; 16],
         value: Option<Vec<u8>>,
+        hash: Option<[u8; 32]>,
+        inline: Vec<u8>,
     },
 }
 
@@ -37,42 +49,70 @@ impl Node {
                 Box::new(Node::Empty),
             ],
             value: None,
+            hash: None,
+            inline: Vec::new(),
+        }
+    }
+
+    fn leaf(path: Vec<u8>, value: Vec<u8>) -> Node {
+        Node::Leaf {
+            path,
+            value,
+            hash: None,
+            inline: Vec::new(),
+        }
+    }
+
+    fn extension(path: Vec<u8>, child: Node) -> Node {
+        Node::Extension {
+            path,
+            child: Box::new(child),
+            hash: None,
+            inline: Vec::new(),
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Trie {
     root: Node,
+    root_hash: Option<[u8; 32]>,
 }
 
 impl Trie {
     pub fn new() -> Trie {
-        Trie { root: Node::Empty }
+        Trie {
+            root: Node::Empty,
+            root_hash: None,
+        }
     }
 
     pub fn insert(&mut self, key: &[u8], value: &[u8]) {
         let nibbles = to_nibbles(key);
         let root = core::mem::replace(&mut self.root, Node::Empty);
         self.root = insert_node(root, &nibbles, value.to_vec());
+        self.root_hash = None;
     }
 
     pub fn delete(&mut self, key: &[u8]) {
         let nibbles = to_nibbles(key);
         let root = core::mem::replace(&mut self.root, Node::Empty);
         self.root = delete_node(root, &nibbles);
+        self.root_hash = None;
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         get_node(&self.root, &to_nibbles(key))
     }
 
-    pub fn root_hash(&self) -> [u8; 32] {
-        let encoded = encode_node(&self.root);
-        if encoded.len() < 32 {
-            keccak256(&encoded)
-        } else {
-            keccak256(&encoded)
+    pub fn root_hash(&mut self) -> [u8; 32] {
+        if let Some(hash) = self.root_hash {
+            return hash;
         }
+        let encoded = seal_node(&mut self.root);
+        let hash = keccak256(&encoded);
+        self.root_hash = Some(hash);
+        hash
     }
 }
 
@@ -96,20 +136,15 @@ fn prefix_len(a: &[u8], b: &[u8]) -> usize {
 
 fn insert_node(node: Node, path: &[u8], value: Vec<u8>) -> Node {
     match node {
-        Node::Empty => Node::Leaf {
-            path: path.to_vec(),
-            value,
-        },
+        Node::Empty => Node::leaf(path.to_vec(), value),
         Node::Leaf {
             path: leaf_path,
             value: leaf_value,
+            ..
         } => {
             let shared = prefix_len(&leaf_path, path);
             if shared == leaf_path.len() && shared == path.len() {
-                return Node::Leaf {
-                    path: leaf_path,
-                    value,
-                };
+                return Node::leaf(leaf_path, value);
             }
             let mut branch = Node::empty_branch();
             if shared == leaf_path.len() {
@@ -120,10 +155,7 @@ fn insert_node(node: Node, path: &[u8], value: Vec<u8>) -> Node {
                 branch = set_branch_child(
                     branch,
                     leaf_path[shared],
-                    Node::Leaf {
-                        path: leaf_path[shared + 1..].to_vec(),
-                        value: leaf_value,
-                    },
+                    Node::leaf(leaf_path[shared + 1..].to_vec(), leaf_value),
                 );
             }
             if shared == path.len() {
@@ -134,41 +166,30 @@ fn insert_node(node: Node, path: &[u8], value: Vec<u8>) -> Node {
                 branch = set_branch_child(
                     branch,
                     path[shared],
-                    Node::Leaf {
-                        path: path[shared + 1..].to_vec(),
-                        value,
-                    },
+                    Node::leaf(path[shared + 1..].to_vec(), value),
                 );
             }
             if shared == 0 {
                 branch
             } else {
-                Node::Extension {
-                    path: path[..shared].to_vec(),
-                    child: Box::new(branch),
-                }
+                Node::extension(path[..shared].to_vec(), branch)
             }
         }
         Node::Extension {
             path: ext_path,
             child,
+            ..
         } => {
             let shared = prefix_len(&ext_path, path);
             if shared == ext_path.len() {
-                return Node::Extension {
-                    path: ext_path,
-                    child: Box::new(insert_node(*child, &path[shared..], value)),
-                };
+                return Node::extension(ext_path, insert_node(*child, &path[shared..], value));
             }
             let mut branch = Node::empty_branch();
             let remaining_ext = if shared + 1 <= ext_path.len() {
                 if shared + 1 == ext_path.len() {
                     *child
                 } else {
-                    Node::Extension {
-                        path: ext_path[shared + 1..].to_vec(),
-                        child,
-                    }
+                    Node::extension(ext_path[shared + 1..].to_vec(), *child)
                 }
             } else {
                 *child
@@ -182,29 +203,26 @@ fn insert_node(node: Node, path: &[u8], value: Vec<u8>) -> Node {
                 branch = set_branch_child(
                     branch,
                     path[shared],
-                    Node::Leaf {
-                        path: path[shared + 1..].to_vec(),
-                        value,
-                    },
+                    Node::leaf(path[shared + 1..].to_vec(), value),
                 );
             }
             if shared == 0 {
                 branch
             } else {
-                Node::Extension {
-                    path: ext_path[..shared].to_vec(),
-                    child: Box::new(branch),
-                }
+                Node::extension(ext_path[..shared].to_vec(), branch)
             }
         }
         Node::Branch {
             mut children,
             value: branch_value,
+            ..
         } => {
             if path.is_empty() {
                 Node::Branch {
                     children,
                     value: Some(value),
+                    hash: None,
+                    inline: Vec::new(),
                 }
             } else {
                 let idx = path[0] as usize;
@@ -213,6 +231,8 @@ fn insert_node(node: Node, path: &[u8], value: Vec<u8>) -> Node {
                 Node::Branch {
                     children,
                     value: branch_value,
+                    hash: None,
+                    inline: Vec::new(),
                 }
             }
         }
@@ -224,9 +244,15 @@ fn set_branch_child(node: Node, nibble: u8, child: Node) -> Node {
         Node::Branch {
             mut children,
             value,
+            ..
         } => {
             children[nibble as usize] = Box::new(child);
-            Node::Branch { children, value }
+            Node::Branch {
+                children,
+                value,
+                hash: None,
+                inline: Vec::new(),
+            }
         }
         other => other,
     }
@@ -238,36 +264,30 @@ fn delete_node(node: Node, path: &[u8]) -> Node {
         Node::Leaf {
             path: leaf_path,
             value,
+            ..
         } => {
             if leaf_path == path {
                 Node::Empty
             } else {
-                Node::Leaf {
-                    path: leaf_path,
-                    value,
-                }
+                Node::leaf(leaf_path, value)
             }
         }
         Node::Extension {
             path: ext_path,
             child,
+            ..
         } => {
             if path.len() >= ext_path.len() && path[..ext_path.len()] == ext_path[..] {
                 let rest = path[ext_path.len()..].to_vec();
-                normalize(Node::Extension {
-                    path: ext_path,
-                    child: Box::new(delete_node(*child, &rest)),
-                })
+                normalize(Node::extension(ext_path, delete_node(*child, &rest)))
             } else {
-                Node::Extension {
-                    path: ext_path,
-                    child,
-                }
+                Node::extension(ext_path, *child)
             }
         }
         Node::Branch {
             mut children,
             mut value,
+            ..
         } => {
             if path.is_empty() {
                 value = None;
@@ -276,40 +296,43 @@ fn delete_node(node: Node, path: &[u8]) -> Node {
                 let child = core::mem::replace(&mut children[idx], Box::new(Node::Empty));
                 children[idx] = Box::new(delete_node(*child, &path[1..]));
             }
-            normalize(Node::Branch { children, value })
+            normalize(Node::Branch {
+                children,
+                value,
+                hash: None,
+                inline: Vec::new(),
+            })
         }
     }
 }
 
 fn normalize(node: Node) -> Node {
     match node {
-        Node::Extension { path, child } => match *child {
+        Node::Extension { path, child, .. } => match *child {
             Node::Empty => Node::Empty,
             Node::Leaf {
                 path: leaf_path,
                 value,
+                ..
             } => {
                 let mut p = path;
                 p.extend_from_slice(&leaf_path);
-                Node::Leaf { path: p, value }
+                Node::leaf(p, value)
             }
             Node::Extension {
                 path: inner,
                 child: inner_child,
+                ..
             } => {
                 let mut p = path;
                 p.extend_from_slice(&inner);
-                Node::Extension {
-                    path: p,
-                    child: inner_child,
-                }
+                Node::extension(p, *inner_child)
             }
-            other => Node::Extension {
-                path,
-                child: Box::new(other),
-            },
+            other => Node::extension(path, other),
         },
-        Node::Branch { children, value } => {
+        Node::Branch {
+            children, value, ..
+        } => {
             let mut count = 0;
             let mut only = 0usize;
             for i in 0..16 {
@@ -320,32 +343,31 @@ fn normalize(node: Node) -> Node {
             }
             if count == 0 {
                 match value {
-                    Some(v) => Node::Leaf {
-                        path: Vec::new(),
-                        value: v,
-                    },
+                    Some(v) => Node::leaf(Vec::new(), v),
                     None => Node::Empty,
                 }
             } else if count == 1 && value.is_none() {
                 let child = children[only].clone();
                 match *child {
-                    Node::Leaf { path, value } => {
+                    Node::Leaf { path, value, .. } => {
                         let mut p = vec![only as u8];
                         p.extend_from_slice(&path);
-                        Node::Leaf { path: p, value }
+                        Node::leaf(p, value)
                     }
-                    Node::Extension { path, child } => {
+                    Node::Extension { path, child, .. } => {
                         let mut p = vec![only as u8];
                         p.extend_from_slice(&path);
-                        Node::Extension { path: p, child }
+                        Node::extension(p, *child)
                     }
-                    other => Node::Extension {
-                        path: vec![only as u8],
-                        child: Box::new(other),
-                    },
+                    other => Node::extension(vec![only as u8], other),
                 }
             } else {
-                Node::Branch { children, value }
+                Node::Branch {
+                    children,
+                    value,
+                    hash: None,
+                    inline: Vec::new(),
+                }
             }
         }
         other => other,
@@ -358,6 +380,7 @@ fn get_node(node: &Node, path: &[u8]) -> Option<Vec<u8>> {
         Node::Leaf {
             path: leaf_path,
             value,
+            ..
         } => {
             if leaf_path == path {
                 Some(value.clone())
@@ -368,6 +391,7 @@ fn get_node(node: &Node, path: &[u8]) -> Option<Vec<u8>> {
         Node::Extension {
             path: ext_path,
             child,
+            ..
         } => {
             if path.len() >= ext_path.len() && path[..ext_path.len()] == ext_path[..] {
                 get_node(child, &path[ext_path.len()..])
@@ -375,7 +399,7 @@ fn get_node(node: &Node, path: &[u8]) -> Option<Vec<u8>> {
                 None
             }
         }
-        Node::Branch { children, value } => {
+        Node::Branch { children, value, .. } => {
             if path.is_empty() {
                 value.clone()
             } else {
@@ -407,52 +431,120 @@ fn hex_prefix(path: &[u8], leaf: bool) -> Vec<u8> {
     out
 }
 
-fn encode_node(node: &Node) -> Vec<u8> {
+fn seal_node(node: &mut Node) -> Vec<u8> {
     match node {
         Node::Empty => rlp::encode(&Rlp::Bytes(Vec::new())),
-        Node::Leaf { path, value } => {
+        Node::Leaf {
+            path,
+            value,
+            hash,
+            inline,
+        } => {
+            if hash.is_some() && !inline.is_empty() {
+                return inline.clone();
+            }
             let item = Rlp::List(vec![
                 Rlp::Bytes(hex_prefix(path, true)),
                 Rlp::Bytes(value.clone()),
             ]);
-            rlp::encode(&item)
+            let encoded = rlp::encode(&item);
+            if encoded.len() < 32 {
+                *inline = encoded.clone();
+            }
+            encoded
         }
-        Node::Extension { path, child } => {
+        Node::Extension {
+            path,
+            child,
+            hash,
+            inline,
+        } => {
+            if hash.is_some() && !inline.is_empty() {
+                return inline.clone();
+            }
             let item = Rlp::List(vec![
                 Rlp::Bytes(hex_prefix(path, false)),
                 node_ref(child),
             ]);
-            rlp::encode(&item)
+            let encoded = rlp::encode(&item);
+            if encoded.len() < 32 {
+                *inline = encoded.clone();
+            }
+            encoded
         }
-        Node::Branch { children, value } => {
+        Node::Branch {
+            children,
+            value,
+            hash,
+            inline,
+        } => {
+            if hash.is_some() && !inline.is_empty() {
+                return inline.clone();
+            }
             let mut items = Vec::with_capacity(17);
             for i in 0..16 {
-                items.push(node_ref(&children[i]));
+                items.push(node_ref(&mut children[i]));
             }
             match value {
                 Some(v) => items.push(Rlp::Bytes(v.clone())),
                 None => items.push(Rlp::Bytes(Vec::new())),
             }
-            rlp::encode(&Rlp::List(items))
+            let encoded = rlp::encode(&Rlp::List(items));
+            if encoded.len() < 32 {
+                *inline = encoded.clone();
+            }
+            encoded
         }
     }
 }
 
-fn node_ref(node: &Node) -> Rlp {
+fn node_ref(node: &mut Node) -> Rlp {
     match node {
         Node::Empty => Rlp::Bytes(Vec::new()),
         _ => {
-            let encoded = encode_node(node);
+            if let Some(cached) = cached_ref(node) {
+                return cached;
+            }
+            let encoded = seal_node(node);
             if encoded.len() < 32 {
-                // inline
                 match rlp::decode(&encoded) {
                     Ok(item) => item,
                     Err(_) => Rlp::Bytes(encoded),
                 }
             } else {
-                Rlp::Bytes(keccak256(&encoded).to_vec())
+                let hash = keccak256(&encoded);
+                set_hash(node, hash);
+                Rlp::Bytes(hash.to_vec())
             }
         }
+    }
+}
+
+fn set_hash(node: &mut Node, value: [u8; 32]) {
+    match node {
+        Node::Empty => {}
+        Node::Leaf { hash, .. } | Node::Extension { hash, .. } | Node::Branch { hash, .. } => {
+            *hash = Some(value);
+        }
+    }
+}
+
+fn cached_ref(node: &Node) -> Option<Rlp> {
+    let (hash, inline) = match node {
+        Node::Empty => return Some(Rlp::Bytes(Vec::new())),
+        Node::Leaf { hash, inline, .. }
+        | Node::Extension { hash, inline, .. }
+        | Node::Branch { hash, inline, .. } => (hash, inline),
+    };
+    if !inline.is_empty() {
+        match rlp::decode(inline) {
+            Ok(item) => Some(item),
+            Err(_) => Some(Rlp::Bytes(inline.clone())),
+        }
+    } else if let Some(hash) = hash {
+        Some(Rlp::Bytes(hash.to_vec()))
+    } else {
+        None
     }
 }
 

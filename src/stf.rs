@@ -101,6 +101,7 @@ pub fn execute_block_with(
         let amount = U256::from_u64(wd.amount_gwei).wrapping_mul(U256::from_u64(1_000_000_000));
         let acc = state.get_mut_or_create(wd.address);
         acc.balance = acc.balance.wrapping_add(amount);
+        state.mark_dirty(wd.address);
     }
     let mut requests = Vec::new();
     if fork.at_least_prague() {
@@ -430,6 +431,7 @@ fn apply_transaction_sender(
         let acc = state.get_mut_or_create(sender);
         acc.balance = acc.balance.wrapping_sub(upfront);
         acc.nonce += 1;
+        state.mark_dirty(sender);
     }
     for item in &tx.access_list {
         let _ = state.get_mut_or_create(item.address);
@@ -466,12 +468,14 @@ fn apply_transaction_sender(
     let execution_grant = gas_left;
     let mut prep_failed = false;
     if tx.tx_type == TxType::SetCode {
+        interp.snapshot = Some(interp.state.clone());
         if interp
             .apply_authorizations(header.chain_id, &mut gas_left, sender, tx.to, tx.value)
             .is_err()
         {
             prep_failed = true;
         }
+        interp.snapshot = None;
     }
     // Dispatch charges are refunded when the top-level frame halts.
     // Authorization charges stay, because those writes survive the call.
@@ -625,12 +629,14 @@ fn apply_transaction_sender(
     {
         let acc = state.get_mut_or_create(sender);
         acc.balance = acc.balance.wrapping_add(refund_value);
+        state.mark_dirty(sender);
     }
     let tip = gas_price.wrapping_sub(base_fee);
     let reward = tip.wrapping_mul(U256::from_u64(gas_used));
     {
         let coinbase = state.get_mut_or_create(header.beneficiary);
         coinbase.balance = coinbase.balance.wrapping_add(reward);
+        state.mark_dirty(header.beneficiary);
     }
     let mut refs = Vec::new();
     for log in &logs {

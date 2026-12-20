@@ -118,6 +118,8 @@ On the O3 binary, the official checks were:
 - Cancun GeneralStateTests from `ethereum/tests`: 2,642 passed, 0 failed
 - Prague state fixtures: 13,919 passed; Osaka state fixtures: 14,664 passed; Amsterdam state fixtures: 16,907 passed
 - Prague blockchain fixtures: 16,540 passed; Osaka blockchain fixtures: 17,463 passed; Amsterdam blockchain fixtures: 26,417 passed
+- Spec sweep total: 108,552 passed, 0 failed
+- Cancun KZG fixtures: 62 files, 2,969 passed, 0 failed
 - State roots for the Prague, Osaka, and Amsterdam state fixtures match Geth 1.17.11
 - 8-transfer block root `c7d05c6ae04db76bad2d211c56d5cb0be60e493fc1d0f02db35011b6e4e75136`, matching Geth
 - 50-transfer block root `93898888d1f5c3975e0c4faa43c4fa0bb04d2816f15bc885302841c542f49355`, matching Geth
@@ -131,7 +133,9 @@ Geth 1.17.11 rejects 6 Amsterdam blockchain cases whose official access-list has
 
 See [BENCHMARKS.md](BENCHMARKS.md) for machine specs, pinned client versions, methodology, and results.
 
-On the recorded run, rattle-eth leads Geth 1.17.11 and revm 43.0.3 on all 7 Cancun EVM workloads, the Amsterdam feature benches, Keccak-256, RLP, MPT, `ecrecover`, and the 8-transfer, 50-transfer, and Amsterdam blocks. Keccak-256 is 586.51 MB/s. `ecrecover` is 34,191.52 ops/s. The 8-transfer block median is 6.314 ms, with the exact Geth state root.
+On the recorded run, rattle-eth leads Geth 1.17.11 and revm 43.0.3 on all 7 Cancun EVM workloads, the Amsterdam feature benches, Keccak-256, RLP, MPT, `ecrecover`, and the 8-transfer, 50-transfer, and Amsterdam blocks. Keccak-256 is 587.49 MB/s. `ecrecover` is 34,262.66 ops/s. The 8-transfer block median is 6.383 ms, with the exact Geth state root.
+
+On the same machine, the Hoodi blocks 1 through 140 Engine API import leads full Geth 1.17.11 and full Reth 2.12.1: 0.977 ms median, 9.813 ms p95, 331.462 ms total, and 1,844.70 Mgas/s, with every public state root matched. KZG point evaluation is 0.212 ms. JSON-RPC `eth_call`, `eth_blockNumber`, `eth_getBlockByNumber`, and `eth_getBalance` each lead both full clients.
 
 ```sh
 python3 bench/run_benchmarks.py
@@ -166,7 +170,7 @@ The crate `verified/` is written in plain Rattle with AnTT `requires`/`ensures` 
 - Sepolia discv4 and RLPx tip download work. Executing Sepolia from genesis stops at the first pre-merge block because difficulty and nonce are still set.
 - Two Sepolia bootnodes, `18.168.182.86` and `52.14.151.177`, did not answer discv4 ping. The other five answered.
 - Geth 1.17.11 and Reth 2.12.1 accept an RLPx peer on this post-merge chain and leave the head unchanged until the Engine API advances it. rattle-eth is the client that executes a chain downloaded over `eth/69`.
-- secp256k1 recovery is variable-time. The recorded bench is 34,191.52 ops/s, ahead of Geth and short of 36,000 ops/s.
+- secp256k1 recovery is variable-time. The recorded bench is 34,262.66 ops/s, ahead of Geth and short of 36,000 ops/s.
 - The EVM is an interpreter.
 
 ## License
